@@ -75,7 +75,9 @@ def run_cmd(cmd: list[str], cwd: Path, what: str,
         env={**os.environ, **(env or {})},
     )
     if proc.returncode != 0:
-        tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-8:]
+        out_lines = (proc.stdout or "").strip().splitlines()[-8:]
+        err_lines = (proc.stderr or "").strip().splitlines()[-8:]
+        tail = (out_lines + err_lines)[-10:]
         raise ReelError(f"{what} failed (exit {proc.returncode}): {' | '.join(tail)}")
     return proc
 
@@ -316,18 +318,47 @@ def main(argv: list[str] | None = None) -> int:
         tmp_dir = Path(tmp_dir_str)
         raw_mp4 = tmp_dir / "raw.mp4"
         manifest = tmp_dir / "render.json"
-        run_cmd(
+        render_proc = subprocess.run(
             [
                 "raea", "render", "edit.tsx",
                 "-o", str(raw_mp4),
                 "--manifest", str(manifest),
                 "--quality", args.quality,
             ],
-            reel_dir,
-            "raea render",
+            cwd=str(reel_dir),
+            capture_output=True,
+            text=True,
         )
-        if not raw_mp4.is_file() or raw_mp4.stat().st_size == 0:
-            raise ReelError("raea render produced no MP4")
+        if args.keyframes_dir is not None:
+            log_dir = Path(args.keyframes_dir)
+            log_dir.mkdir(parents=True, exist_ok=True)
+            log_text = (
+                f"exit_code={render_proc.returncode}\n"
+                f"--- stdout ---\n{render_proc.stdout or ''}\n"
+                f"--- stderr ---\n{render_proc.stderr or ''}\n"
+            )
+            (log_dir / "raea-render.log").write_text(log_text, encoding="utf-8")
+
+        raw_valid = (
+            raw_mp4.is_file()
+            and raw_mp4.stat().st_size > 0
+            and probe_duration(raw_mp4) > 0.0
+        )
+        if render_proc.returncode != 0:
+            if raw_valid:
+                print(
+                    f"WARN  raea render exited {render_proc.returncode} after writing valid MP4 "
+                    f"(continuing to qa_media; full details in private R2 raea-render.log)"
+                )
+            else:
+                out_lines = (render_proc.stdout or "").strip().splitlines()[-8:]
+                err_lines = (render_proc.stderr or "").strip().splitlines()[-8:]
+                tail = (out_lines + err_lines)[-10:]
+                raise ReelError(
+                    f"raea render failed (exit {render_proc.returncode}): {' | '.join(tail)}"
+                )
+        elif not raw_valid:
+            raise ReelError("raea render produced no valid MP4")
 
         info = normalize_reel(raw_mp4, out)
 
