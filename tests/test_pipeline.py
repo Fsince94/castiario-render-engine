@@ -867,7 +867,7 @@ class WorkflowTests(unittest.TestCase):
     def test_reel_workflow_sets_vulkan_and_installs_raea(self) -> None:
         text = (WORKFLOWS / "render-reel.yml").read_text(encoding="utf-8")
         self.assertIn("VK_ICD_FILENAMES", text)
-        self.assertIn("lvp_icd.x86_64.json", text)
+        self.assertIn("lvp_icd", text)
         self.assertIn("https://raea.io/install", text)
         self.assertIn("mesa-vulkan-drivers", text)
         self.assertIn("raea-linux-x64-", text)

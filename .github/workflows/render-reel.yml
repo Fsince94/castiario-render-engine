@@ -58,8 +58,6 @@ jobs:
     name: Render reel
     runs-on: ubuntu-latest
     env:
-      VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
-      VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
       LIBGL_ALWAYS_SOFTWARE: "1"
       GALLIUM_DRIVER: llvmpipe
     steps:
@@ -79,6 +77,11 @@ jobs:
             libvulkan1 libvulkan-dev mesa-vulkan-drivers vulkan-tools \
             libegl1 libgl1 libgles2 libgl1-mesa-dri libgbm1 \
             libxkbcommon0 libwayland-client0 xvfb
+          LVP_ICD=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -n 1)
+          test -n "$LVP_ICD"
+          echo "VK_ICD_FILENAMES=$LVP_ICD" >> "$GITHUB_ENV"
+          echo "VK_DRIVER_FILES=$LVP_ICD" >> "$GITHUB_ENV"
+          echo "WGPU_BACKEND=vulkan" >> "$GITHUB_ENV"
 
       - name: Restore RAEA toolchain
         uses: actions/cache@v4
