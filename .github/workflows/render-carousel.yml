@@ -1,0 +1,152 @@
+name: Render carousel
+
+# Renders one 4:5 Castiario carousel with the RAEA headless renderer and
+# ffmpeg on a standard runner. Private payloads travel only through Cloudflare
+# R2 under render-jobs/<job_id>/. No GitHub Artifacts are produced.
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: Opaque render job identifier
+        required: true
+        type: string
+      archive_ext:
+        description: Input bundle extension
+        required: false
+        default: tar.zst
+        type: choice
+        options:
+          - tar.zst
+          - tar.gz
+      frames:
+        description: Number of slides to render
+        required: false
+        default: "7"
+        type: string
+      send_telegram:
+        description: Send the preview to the admin Telegram chat
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: render-carousel-${{ inputs.job_id }}
+  cancel-in-progress: false
+
+env:
+  R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+  R2_BUCKET: ${{ secrets.R2_BUCKET }}
+  R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+  R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  render:
+    name: Render carousel
+    runs-on: ubuntu-latest
+    env:
+      LIBGL_ALWAYS_SOFTWARE: "1"
+      GALLIUM_DRIVER: llvmpipe
+    steps:
+      - name: Check out engine
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            ffmpeg zstd \
+            libvulkan1 libvulkan-dev mesa-vulkan-drivers vulkan-tools \
+            libegl1 libgl1 libgles2 libgl1-mesa-dri libgbm1 \
+            libxkbcommon0 libwayland-client0 xvfb
+          LVP_ICD=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -n 1)
+          test -n "$LVP_ICD"
+          echo "VK_ICD_FILENAMES=$LVP_ICD" >> "$GITHUB_ENV"
+          echo "VK_DRIVER_FILES=$LVP_ICD" >> "$GITHUB_ENV"
+          echo "WGPU_BACKEND=vulkan" >> "$GITHUB_ENV"
+
+      - name: Restore RAEA toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.raea
+          key: raea-linux-x64-v2
+          restore-keys: |
+            raea-linux-x64-
+
+      - name: Install RAEA
+        run: |
+          if [ ! -x "$HOME/.raea/bin/raea" ] && [ ! -x "$HOME/.local/bin/raea" ]; then
+            curl -fsSL https://raea.io/install | sh
+          fi
+          mkdir -p "$HOME/.local/bin"
+          if [ -x "$HOME/.raea/bin/raea" ] && [ ! -x "$HOME/.local/bin/raea" ]; then
+            ln -sf "$HOME/.raea/bin/raea" "$HOME/.local/bin/raea"
+          fi
+          echo "$HOME/.raea/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Verify RAEA and software Vulkan
+        run: |
+          raea --version
+          ls -la /usr/share/vulkan/icd.d/
+          vulkaninfo --summary 2>&1 | head -n 30 || true
+
+      - name: Download input bundle
+        run: |
+          mkdir -p /tmp/render-work
+          python3 pipeline/r2_storage.py get \
+            --key "render-jobs/${{ inputs.job_id }}/input.${{ inputs.archive_ext }}" \
+            --dest "/tmp/render-work/input.${{ inputs.archive_ext }}"
+
+      - name: Unpack input bundle
+        run: |
+          python3 pipeline/ci_job.py unpack \
+            --archive "/tmp/render-work/input.${{ inputs.archive_ext }}" \
+            --dest /tmp/render-work
+
+      - name: Render carousel
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" \
+            python3 pipeline/render_carousel.py \
+            --carousel-dir /tmp/render-work/carousel \
+            --out-dir /tmp/render-work/out \
+            --frames "${{ inputs.frames }}" \
+            --ci-quiet
+
+      - name: Upload carousel outputs
+        if: always()
+        run: |
+          # Uploads slide-*.jpg, preview-grid.jpg, preview.mp4, qa-report.json
+          if [ -d /tmp/render-work/out ]; then
+            python3 pipeline/ci_job.py upload-dir \
+              --dir /tmp/render-work/out \
+              --prefix "render-jobs/${{ inputs.job_id }}/output"
+          fi
+
+      - name: Telegram preview
+        if: ${{ inputs.send_telegram }}
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_ADMIN_ID: ${{ secrets.TELEGRAM_ADMIN_ID }}
+        run: |
+          python3 pipeline/telegram_notify.py \
+            --video /tmp/render-work/out/preview.mp4 \
+            --r2-key "render-jobs/${{ inputs.job_id }}/output/preview.mp4" \
+            --job-id "${{ inputs.job_id }}" \
+            --engine raea \
+            --qa-report /tmp/render-work/out/qa-report.json \
+            --ci-quiet
+
+      - name: Wipe workspace
+        if: always()
+        run: rm -rf /tmp/render-work

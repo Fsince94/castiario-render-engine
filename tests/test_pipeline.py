@@ -18,6 +18,7 @@ import sys
 import tempfile
 import unittest
 import urllib.parse
+from argparse import Namespace
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
@@ -33,8 +34,10 @@ import ci_job  # noqa: E402
 import dispatch  # noqa: E402
 import qa_media  # noqa: E402
 import r2_storage  # noqa: E402
+import render_carousel  # noqa: E402
 import render_reel  # noqa: E402
 import render_scene  # noqa: E402
+import render_story  # noqa: E402
 import telegram_notify  # noqa: E402
 
 FIXED_NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
@@ -42,6 +45,7 @@ ACCESS_KEY = "AKIAEXAMPLEACCESS"
 SECRET_KEY = "exampleSecretKeyThatMustNeverLeak"
 ENDPOINT = "https://account123.r2.cloudflarestorage.com"
 BUCKET = "castiario-render-private"
+HAS_FFMPEG = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
 
 
 def quote(value: str) -> str:
@@ -272,6 +276,115 @@ def make_reel_project(root: Path, with_sfx: bool = True) -> tuple[Path, Path]:
     (kit / "impact.wav").write_bytes(b"wav")
     (kit / "nested" / "slide.wav").write_bytes(b"wav")
     return reel, kit
+
+
+def make_carousel_project(root: Path, frames: int = 7) -> Path:
+    brand = root / "brand-kit"
+    (brand / "fonts").mkdir(parents=True)
+    (brand / "fonts" / "montserrat-400.ttf").write_bytes(b"font")
+    (brand / "logos").mkdir()
+    (brand / "logos" / "icon-512.png").write_bytes(b"png")
+    (brand / "castiario-kit.tsx").write_text("export const kit = 1;\n", encoding="utf-8")
+    (brand / "tokens.ts").write_text("export const tokens = {};\n", encoding="utf-8")
+
+    carousel = root / "carousel-project"
+    (carousel / "components").mkdir(parents=True)
+    (carousel / "assets" / "brand-icons").mkdir(parents=True)
+    (carousel / "assets" / "brand-icons" / "openai.png").write_bytes(b"png")
+    (carousel / "components" / "castiario-kit.tsx").symlink_to(
+        brand / "castiario-kit.tsx")
+    (carousel / "components" / "tokens.ts").symlink_to(brand / "tokens.ts")
+    (carousel / "assets" / "fonts").symlink_to(
+        brand / "fonts", target_is_directory=True)
+    (carousel / "assets" / "logos").symlink_to(
+        brand / "logos", target_is_directory=True)
+    (carousel / "media").symlink_to(carousel / "assets", target_is_directory=True)
+    (carousel / "out").mkdir()
+    (carousel / "out" / "slide-01.jpg").write_bytes(b"jpg")
+    (carousel / "out" / "stale.mp4").write_bytes(b"mp4")
+    (carousel / "edit.tsx").write_text(
+        f"const TOTAL = {frames};\n", encoding="utf-8")
+    (carousel / "caption.txt").write_text("caption", encoding="utf-8")
+    return carousel
+
+
+def make_story_project(root: Path) -> tuple[Path, Path, Path, Path]:
+    assets = root / "shared" / "assets"
+    (assets / "fonts").mkdir(parents=True)
+    (assets / "fonts" / "montserrat-600.ttf").write_bytes(b"font")
+    (assets / "logos").mkdir()
+    (assets / "logos" / "icon-512.png").write_bytes(b"png")
+    (assets / "bgm").mkdir()
+    (assets / "bgm" / "bgm.mp3").write_bytes(b"bgm")
+
+    kit = root / "Audio" / "castiario-sfx" / "earshot-film-kit"
+    kit.mkdir(parents=True)
+    (kit / "impact.wav").write_bytes(b"wav")
+
+    video = root / "source-video.mp4"
+    video.write_bytes(b"mp4")
+
+    story = root / "story-project"
+    (story / "components").mkdir(parents=True)
+    (story / "components" / "panel.tsx").write_text("export 1;\n", encoding="utf-8")
+    (story / "out").mkdir()
+    (story / "out" / "old.mp4").write_bytes(b"old")
+    (story / "out" / "preview-grid.jpg").write_bytes(b"old")
+    (story / "build_story.py").write_text(
+        "from pathlib import Path\n"
+        f'SOURCE_VIDEO = Path("{video}")\n'
+        f'ASSETS_ROOT = Path("{assets}")\n'
+        'FONTS_DIR = ASSETS_ROOT / "fonts"\n'
+        'BGM_MP3 = ASSETS_ROOT / "bgm" / "bgm.mp3"\n'
+        'ICON_PNG = ASSETS_ROOT / "logos" / "icon-512.png"\n'
+        f'SFX_DIR = Path("{kit}")\n'
+        "\n"
+        "def main():\n"
+        "    OUT_DIR.mkdir(parents=True, exist_ok=True)\n"
+        "    out_mp4 = OUT_DIR / \"story.mp4\"\n"
+        "    grid_jpg = OUT_DIR / \"preview-grid.jpg\"\n"
+        "    return out_mp4, grid_jpg\n",
+        encoding="utf-8",
+    )
+    return story, assets, kit, video
+
+
+def write_fake_raea(bin_dir: Path, png: Path) -> Path:
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    script = bin_dir / "raea"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import os, shutil, sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "out = Path(args[args.index('-o') + 1])\n"
+        "src = Path(os.environ['FAKE_RAEA_PNG'])\n"
+        "if '--at' in args and os.environ.get('FAKE_RAEA_SINGLE') != '1':\n"
+        "    out.mkdir(parents=True, exist_ok=True)\n"
+        "    for value in args[args.index('--at') + 1].split(','):\n"
+        "        shutil.copyfile(src, out / f'frame-{int(value):05d}.png')\n"
+        "elif '--at' in args:\n"
+        "    out.mkdir(parents=True, exist_ok=True)\n"
+        "    shutil.copyfile(src, out / 'single.png')\n"
+        "else:\n"
+        "    out.parent.mkdir(parents=True, exist_ok=True)\n"
+        "    shutil.copyfile(src, out)\n"
+        "print('APPLIED')\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    return script
+
+
+def make_solid_png(path: Path, width: int, height: int) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+         "-f", "lavfi", "-i", f"color=c=0x070a10:s={width}x{height}",
+         "-frames:v", "1", str(path)],
+        check=True,
+    )
+    return path
 
 
 # --------------------------------------------------------------------------- #
@@ -812,6 +925,332 @@ class GeneralisationTests(TempDirTestCase):
 
 
 # --------------------------------------------------------------------------- #
+# carousel renderer
+# --------------------------------------------------------------------------- #
+class CarouselRenderTests(TempDirTestCase):
+    def test_detect_frame_count_and_layout(self) -> None:
+        carousel = make_carousel_project(self.tmp, frames=9)
+        self.assertEqual(render_carousel.detect_frame_count(carousel), 9)
+        (carousel / "edit.tsx").write_text("export const TOTAL = 12;\n", encoding="utf-8")
+        self.assertEqual(render_carousel.detect_frame_count(carousel), 12)
+        (carousel / "edit.tsx").write_text("const x = 1;\n", encoding="utf-8")
+        self.assertIsNone(render_carousel.detect_frame_count(carousel))
+        self.assertEqual(render_carousel.grid_layout(7), (4, 2))
+        self.assertEqual(render_carousel.grid_layout(9), (4, 3))
+        with self.assertRaises(render_carousel.CarouselError):
+            render_carousel.grid_layout(13)
+        self.assertEqual(render_carousel.parse_frames(None, 9), 9)
+        self.assertEqual(render_carousel.parse_frames(5, 9), 5)
+        self.assertEqual(render_carousel.parse_frames(None, None), 7)
+
+    @unittest.skipUnless(HAS_FFMPEG, "ffmpeg is not installed")
+    def test_slide_verification_rejects_wrong_resolution(self) -> None:
+        png = make_solid_png(self.tmp / "small.png", 100, 100)
+        with self.assertRaises(render_carousel.CarouselError):
+            render_carousel.normalize_slides([png], self.tmp / "out")
+
+    @unittest.skipUnless(HAS_FFMPEG, "ffmpeg is not installed")
+    def test_render_frames_falls_back_to_per_frame(self) -> None:
+        carousel = make_carousel_project(self.tmp, frames=2)
+        png = make_solid_png(self.tmp / "plate.png", 1080, 1350)
+        bin_dir = self.tmp / "bin"
+        write_fake_raea(bin_dir, png)
+        env = {
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            "FAKE_RAEA_PNG": str(png),
+            "FAKE_RAEA_SINGLE": "1",
+        }
+        with mock.patch.dict(os.environ, env, clear=False):
+            stills = render_carousel.render_frames(carousel, 2, self.tmp / "frames")
+        self.assertEqual([path.name for path in stills],
+                         ["frame-00000.png", "frame-00001.png"])
+
+    @unittest.skipUnless(HAS_FFMPEG, "ffmpeg is not installed")
+    def test_main_renders_slides_grid_preview_and_report(self) -> None:
+        carousel = make_carousel_project(self.tmp, frames=3)
+        png = make_solid_png(self.tmp / "plate.png", 1080, 1350)
+        bin_dir = self.tmp / "bin"
+        write_fake_raea(bin_dir, png)
+        out_dir = self.tmp / "out"
+        env = {
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            "FAKE_RAEA_PNG": str(png),
+        }
+        stdout = io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=False), redirect_stdout(stdout):
+            code = render_carousel.main([
+                "--carousel-dir", str(carousel), "--out-dir", str(out_dir),
+                "--frames", "3", "--slide-duration", "0.2", "--ci-quiet",
+            ])
+        self.assertEqual(code, 0)
+        for index in (1, 2, 3):
+            slide = out_dir / f"slide-{index:02d}.jpg"
+            self.assertTrue(slide.is_file())
+            self.assertEqual(render_carousel.probe_dimensions(slide), (1080, 1350))
+        grid = out_dir / "preview-grid.jpg"
+        preview = out_dir / "preview.mp4"
+        self.assertEqual(render_carousel.probe_dimensions(grid), (1440, 900))
+        self.assertEqual(render_carousel.probe_dimensions(preview), (1080, 1350))
+        self.assertAlmostEqual(render_carousel.probe_duration(preview), 0.6, places=2)
+        report_text = (out_dir / "qa-report.json").read_text(encoding="utf-8")
+        report = json.loads(report_text)
+        self.assertEqual(report["verdict"], "PASS")
+        self.assertEqual(report["slide_count"], 3)
+        self.assertEqual(report["preview"]["width"], 1080)
+        self.assertEqual(report["preview"]["height"], 1350)
+        self.assertNotIn(str(carousel), report_text)
+        self.assertNotIn(str(carousel), stdout.getvalue())
+        self.assertIn("frames=3", stdout.getvalue())
+
+
+# --------------------------------------------------------------------------- #
+# story renderer
+# --------------------------------------------------------------------------- #
+class StoryRenderTests(TempDirTestCase):
+    def test_detects_shared_assets_and_source(self) -> None:
+        story, assets, kit, video = make_story_project(self.tmp)
+        text = render_story.read_story_script(story)
+        self.assertEqual(render_story.detect_source_video(story, text),
+                         video.resolve())
+        self.assertEqual(render_story.detect_assets_root(story, text),
+                         assets.resolve())
+        self.assertEqual(render_story.detect_sfx_kit(story, text), kit.resolve())
+
+    def test_patch_uses_environment_and_ci_bundles(self) -> None:
+        story, assets, kit, video = make_story_project(self.tmp)
+        ci_source = story / "_ci_source" / "video.mp4"
+        ci_source.parent.mkdir(parents=True)
+        shutil.copyfile(video, ci_source)
+        ci_font = story / "_ci_assets" / "fonts" / "montserrat-600.ttf"
+        ci_font.parent.mkdir(parents=True)
+        ci_font.write_bytes(b"font")
+        ci_sfx = story / "_ci_sfx" / "earshot-film-kit" / "impact.wav"
+        ci_sfx.parent.mkdir(parents=True)
+        ci_sfx.write_bytes(b"wav")
+
+        text = render_story.read_story_script(story)
+        patched = render_story.patch_story_script(
+            text, story, None, None, None,
+            self.tmp / "master.mp4", self.tmp / "grid.jpg",
+        )
+        self.assertIn("import os as _castiario_os", patched)
+        for env_name in ("CASTIARIO_SOURCE_VIDEO", "CASTIARIO_ASSETS_ROOT",
+                         "CASTIARIO_SFX_DIR", "CASTIARIO_OUT_MP4",
+                         "CASTIARIO_GRID_JPG"):
+            self.assertIn(env_name, patched)
+        self.assertIn(str(ci_source), patched)
+        self.assertIn(str(story / "_ci_assets"), patched)
+        self.assertIn(str(story / "_ci_sfx" / "earshot-film-kit"), patched)
+        self.assertNotIn(str(assets), patched)
+        self.assertNotIn(str(kit), patched)
+
+    def test_supports_ci_work_flag(self) -> None:
+        self.assertTrue(render_story.supports_ci_work("parser.add('--ci-work')"))
+        self.assertTrue(render_story.supports_ci_work("ci_work = 1"))
+        self.assertFalse(render_story.supports_ci_work("print('hello')"))
+
+    def test_run_story_honours_environment_contract(self) -> None:
+        story, assets, kit, video = make_story_project(self.tmp)
+        (story / "build_story.py").write_text(
+            "import os\n"
+            "from pathlib import Path\n"
+            "out = Path(os.environ['CASTIARIO_OUT_MP4'])\n"
+            "out.parent.mkdir(parents=True, exist_ok=True)\n"
+            "out.write_bytes(b'portable-mp4')\n"
+            "grid = Path(os.environ['CASTIARIO_GRID_JPG'])\n"
+            "grid.write_bytes(b'portable-grid')\n"
+            "assert Path(os.environ['CASTIARIO_STORY_DIR']).name == 'story-project'\n"
+            "assert os.environ['CASTIARIO_SOURCE_VIDEO'].endswith('source-video.mp4')\n"
+            "assert os.environ['CASTIARIO_ASSETS_ROOT'].endswith('assets')\n"
+            "assert os.environ['CASTIARIO_SFX_DIR'].endswith('earshot-film-kit')\n",
+            encoding="utf-8",
+        )
+        out = self.tmp / "master.mp4"
+        grid = self.tmp / "preview-grid.jpg"
+        info = render_story.run_story(story, out, grid, video, assets, kit)
+        self.assertEqual(out.read_bytes(), b"portable-mp4")
+        self.assertEqual(grid.read_bytes(), b"portable-grid")
+        self.assertTrue(info["grid"])
+        self.assertEqual(info["bytes"], len(b"portable-mp4"))
+
+    @unittest.skipUnless(HAS_FFMPEG, "ffmpeg is not installed")
+    def test_run_story_extracts_grid_when_script_does_not_write_one(self) -> None:
+        story, _, _, _ = make_story_project(self.tmp)
+        video = self.tmp / "real-story.mp4"
+        subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+             "-f", "lavfi", "-i", "color=c=0x070a10:s=1080x1920:r=30",
+             "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+             "-t", "1.2", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+             "-c:a", "aac", "-shortest", str(video)],
+            check=True,
+        )
+        (story / "build_story.py").write_text(
+            "import os, shutil\n"
+            "from pathlib import Path\n"
+            "out = Path(os.environ['CASTIARIO_OUT_MP4'])\n"
+            "out.parent.mkdir(parents=True, exist_ok=True)\n"
+            "shutil.copyfile(os.environ['FAKE_STORY_MP4'], out)\n",
+            encoding="utf-8",
+        )
+        out = self.tmp / "master.mp4"
+        grid = self.tmp / "preview-grid.jpg"
+        with mock.patch.dict(os.environ, {"FAKE_STORY_MP4": str(video)}, clear=False):
+            info = render_story.run_story(story, out, grid)
+        self.assertTrue(info["grid"])
+        self.assertTrue(grid.is_file())
+        self.assertEqual(render_story.probe_dimensions(grid), (1080, 1280))
+
+
+# --------------------------------------------------------------------------- #
+# carousel / story dispatch
+# --------------------------------------------------------------------------- #
+class CarouselStoryDispatchTests(TempDirTestCase):
+    def test_carousel_frames_and_media_status(self) -> None:
+        carousel = make_carousel_project(self.tmp, frames=9)
+        self.assertEqual(dispatch.detect_carousel_frames(carousel), 9)
+        self.assertEqual(dispatch.media_symlink_status(carousel),
+                         "would-normalize:media->assets")
+
+    def test_carousel_list_dereferences_brand_kit(self) -> None:
+        carousel = make_carousel_project(self.tmp)
+        arcs = [arc for arc, _ in dispatch.build_carousel_file_list(carousel)]
+        self.assertIn("carousel/edit.tsx", arcs)
+        self.assertIn("carousel/components/castiario-kit.tsx", arcs)
+        self.assertIn("carousel/components/tokens.ts", arcs)
+        self.assertIn("carousel/assets/fonts/montserrat-400.ttf", arcs)
+        self.assertIn("carousel/assets/logos/icon-512.png", arcs)
+        self.assertIn("carousel/assets/brand-icons/openai.png", arcs)
+        self.assertFalse(any(arc.startswith("carousel/out/") for arc in arcs))
+        self.assertNotIn("carousel/media", arcs)
+        self.assertFalse(any(arc.endswith(".mp4") for arc in arcs))
+
+    def test_carousel_pack_is_link_free(self) -> None:
+        carousel = make_carousel_project(self.tmp)
+        entries = dispatch.build_carousel_file_list(carousel)
+        packed = dispatch.pack_bundle(entries, self.tmp / "carousel.tar.gz")
+        dest = self.tmp / "unpacked"
+        ci_job.unpack_archive(packed, dest)
+        self.assertFalse(any(path.is_symlink() for path in dest.rglob("*")))
+        kit = dest / "carousel" / "components" / "castiario-kit.tsx"
+        self.assertTrue(kit.is_file())
+        self.assertEqual(kit.read_text(encoding="utf-8"), "export const kit = 1;\n")
+        self.assertTrue((dest / "carousel" / "assets" / "fonts"
+                         / "montserrat-400.ttf").is_file())
+        self.assertFalse((dest / "carousel" / "out").exists())
+        self.assertFalse((dest / "carousel" / "media").exists())
+
+    def test_carousel_dry_run_reports_total_frames(self) -> None:
+        carousel = make_carousel_project(self.tmp, frames=9)
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            code = dispatch.main(["carousel", str(carousel), "--dry-run"])
+        self.assertEqual(code, 0)
+        text = stdout.getvalue()
+        self.assertIn("render-carousel.yml", text)
+        self.assertIn("frames      9 (edit.tsx TOTAL)", text)
+        self.assertIn("dry-run     no upload, no dispatch", text)
+
+    def test_story_list_bundles_shared_references(self) -> None:
+        story, _, _, _ = make_story_project(self.tmp)
+        arcs = [arc for arc, _ in dispatch.build_story_file_list(story)]
+        self.assertIn("story/build_story.py", arcs)
+        self.assertIn("story/components/panel.tsx", arcs)
+        self.assertIn("story/_ci_source/video.mp4", arcs)
+        self.assertIn("story/_ci_assets/fonts/montserrat-600.ttf", arcs)
+        self.assertIn("story/_ci_assets/logos/icon-512.png", arcs)
+        self.assertIn("story/_ci_assets/bgm/bgm.mp3", arcs)
+        self.assertIn("story/_ci_sfx/earshot-film-kit/impact.wav", arcs)
+        self.assertFalse(any("story/out/" in arc for arc in arcs))
+        self.assertFalse(any(arc.endswith(".mp4") and not arc.endswith("video.mp4")
+                             for arc in arcs))
+
+    def test_story_dry_run_bundles_references(self) -> None:
+        story, _, _, _ = make_story_project(self.tmp)
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            code = dispatch.main(["story", str(story), "--dry-run"])
+        self.assertEqual(code, 0)
+        text = stdout.getvalue()
+        self.assertIn("render-story.yml", text)
+        self.assertIn("source      bundled", text)
+        self.assertIn("assets      bundled", text)
+        self.assertIn("sfx kit     bundled", text)
+
+    def test_ci_job_resolves_bundle_roots(self) -> None:
+        bundle = self.tmp / "bundle"
+        (bundle / "carousel").mkdir(parents=True)
+        (bundle / "carousel" / "edit.tsx").write_text("const TOTAL = 2;\n",
+                                                        encoding="utf-8")
+        (bundle / "story").mkdir()
+        (bundle / "story" / "build_story.py").write_text("print(1)\n",
+                                                           encoding="utf-8")
+        self.assertEqual(ci_job.resolve_carousel_dir(bundle),
+                         (bundle / "carousel").resolve())
+        self.assertEqual(ci_job.resolve_story_dir(bundle),
+                         (bundle / "story").resolve())
+
+
+# --------------------------------------------------------------------------- #
+# pull
+# --------------------------------------------------------------------------- #
+class FakeR2Client:
+    def __init__(self, keys: list[str], payload: bytes = b"data") -> None:
+        self.keys = keys
+        self.payload = payload
+
+    def list_objects(self, prefix: str = "", timeout: int = 120) -> list[dict]:
+        return [{"key": key} for key in self.keys if key.startswith(prefix)]
+
+    def head(self, key: str, timeout: int = 60) -> dict | None:
+        return {"size": len(self.payload)} if key in self.keys else None
+
+    def get_file(self, key: str, dest: Path, timeout: int = 3600) -> dict:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(self.payload)
+        return {"size": len(self.payload), "sha256": "0" * 64}
+
+
+class PullTests(TempDirTestCase):
+    def test_pull_downloads_every_carousel_output(self) -> None:
+        keys = [
+            "render-jobs/job-1/output/slide-01.jpg",
+            "render-jobs/job-1/output/slide-02.jpg",
+            "render-jobs/job-1/output/preview-grid.jpg",
+            "render-jobs/job-1/output/preview.mp4",
+            "render-jobs/job-1/output/qa-report.json",
+            "render-jobs/job-1/output/keyframes/reel-kf01.jpg",
+            "render-jobs/job-1/input.tar.zst",
+        ]
+        client = FakeR2Client(keys)
+        dest = self.tmp / "pull"
+        with mock.patch.object(dispatch.r2_storage.R2Client, "from_env",
+                               return_value=client):
+            code = dispatch.command_pull(Namespace(
+                job_id="job-1", dest=dest, env_file=None,
+                include_report=True, include_keyframes=True,
+            ))
+        self.assertEqual(code, 0)
+        for name in ("slide-01.jpg", "slide-02.jpg", "preview-grid.jpg",
+                     "preview.mp4", "qa-report.json", "keyframes/reel-kf01.jpg"):
+            self.assertTrue((dest / name).is_file(), name)
+        self.assertFalse((dest / "input.tar.zst").exists())
+
+    def test_pull_falls_back_to_master_when_listing_is_empty(self) -> None:
+        client = FakeR2Client(["render-jobs/job-2/output/master.mp4"])
+        client.list_objects = lambda prefix="", timeout=120: []  # type: ignore[method-assign]
+        dest = self.tmp / "fallback"
+        with mock.patch.object(dispatch.r2_storage.R2Client, "from_env",
+                               return_value=client):
+            code = dispatch.command_pull(Namespace(
+                job_id="job-2", dest=dest, env_file=None,
+                include_report=False, include_keyframes=False,
+            ))
+        self.assertEqual(code, 0)
+        self.assertTrue((dest / "master.mp4").is_file())
+
+
+# --------------------------------------------------------------------------- #
 # workflows
 # --------------------------------------------------------------------------- #
 class WorkflowTests(unittest.TestCase):
@@ -826,12 +1265,15 @@ class WorkflowTests(unittest.TestCase):
         return data.get("on") or data.get(True) or {}
 
     def test_workflow_files_exist(self) -> None:
-        self.assertTrue((WORKFLOWS / "render-course.yml").is_file())
-        self.assertTrue((WORKFLOWS / "render-reel.yml").is_file())
+        for name in ("render-course.yml", "render-reel.yml",
+                     "render-carousel.yml", "render-story.yml"):
+            self.assertTrue((WORKFLOWS / name).is_file(), name)
 
     def test_workflows_are_valid_yaml_with_expected_jobs(self) -> None:
         for name, jobs in (("render-course.yml", {"plan", "render-scene", "assemble"}),
-                           ("render-reel.yml", {"render"})):
+                           ("render-reel.yml", {"render"}),
+                           ("render-carousel.yml", {"render"}),
+                           ("render-story.yml", {"render"})):
             path = WORKFLOWS / name
             data = self.load_yaml(path)
             if data is None:  # pragma: no cover
@@ -875,6 +1317,41 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("--keyframes-dir", text)
         self.assertIn("sendVideo", (ROOT / "pipeline" / "telegram_notify.py")
                       .read_text(encoding="utf-8"))
+
+    def test_carousel_workflow_uses_lavapipe_and_uploads_previews(self) -> None:
+        text = (WORKFLOWS / "render-carousel.yml").read_text(encoding="utf-8")
+        self.assertIn("permissions:\n  contents: read", text)
+        self.assertIn("lvp_icd", text)
+        self.assertIn("VK_ICD_FILENAMES", text)
+        self.assertIn("raea-linux-x64-v2", text)
+        self.assertIn("xvfb-run", text)
+        self.assertIn("render_carousel.py", text)
+        self.assertIn('--frames "${{ inputs.frames }}"', text)
+        self.assertIn("preview.mp4", text)
+        self.assertIn("preview-grid.jpg", text)
+        self.assertIn("qa-report.json", text)
+        self.assertIn("upload-dir", text)
+        self.assertIn("send_telegram", text)
+        self.assertNotIn("actions/upload-artifact", text)
+        self.assertIn("if: always()", text)
+        self.assertIn("rm -rf /tmp/render-work", text)
+
+    def test_story_workflow_installs_pillow_and_runs_qa(self) -> None:
+        text = (WORKFLOWS / "render-story.yml").read_text(encoding="utf-8")
+        self.assertIn("permissions:\n  contents: read", text)
+        self.assertIn("python3-pil", text)
+        self.assertIn("ffmpeg", text)
+        self.assertIn("zstd", text)
+        self.assertIn("render_story.py", text)
+        self.assertIn("qa_media.py", text)
+        self.assertIn("--profile reel", text)
+        self.assertIn("master.mp4", text)
+        self.assertIn("preview-grid.jpg", text)
+        self.assertIn("qa-report.json", text)
+        self.assertIn("send_telegram", text)
+        self.assertNotIn("actions/upload-artifact", text)
+        self.assertIn("if: always()", text)
+        self.assertIn("rm -rf /tmp/render-work", text)
 
     def test_secrets_are_never_written_to_the_console(self) -> None:
         for path in list(WORKFLOWS.glob("*.yml")) + list(PIPELINE.glob("*.py")):

@@ -1,0 +1,128 @@
+name: Render story
+
+# Builds one 9:16 Castiario Story with a self-contained story script plus
+# ffmpeg and system Pillow on a standard runner. Private payloads travel only
+# through Cloudflare R2 under render-jobs/<job_id>/. No GitHub Artifacts are
+# produced.
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: Opaque render job identifier
+        required: true
+        type: string
+      archive_ext:
+        description: Input bundle extension
+        required: false
+        default: tar.zst
+        type: choice
+        options:
+          - tar.zst
+          - tar.gz
+      send_telegram:
+        description: Send the story master to the admin Telegram chat
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: render-story-${{ inputs.job_id }}
+  cancel-in-progress: false
+
+env:
+  R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+  R2_BUCKET: ${{ secrets.R2_BUCKET }}
+  R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+  R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  render:
+    name: Render story
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out engine
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg zstd python3-pil
+
+      - name: Download input bundle
+        run: |
+          mkdir -p /tmp/render-work
+          python3 pipeline/r2_storage.py get \
+            --key "render-jobs/${{ inputs.job_id }}/input.${{ inputs.archive_ext }}" \
+            --dest "/tmp/render-work/input.${{ inputs.archive_ext }}"
+
+      - name: Unpack input bundle
+        run: |
+          python3 pipeline/ci_job.py unpack \
+            --archive "/tmp/render-work/input.${{ inputs.archive_ext }}" \
+            --dest /tmp/render-work
+
+      - name: Build story
+        run: |
+          python3 pipeline/render_story.py \
+            --story-dir /tmp/render-work/story \
+            --out /tmp/render-work/master.mp4 \
+            --grid /tmp/render-work/preview-grid.jpg \
+            --ci-quiet
+
+      - name: Quality gate
+        run: |
+          python3 pipeline/qa_media.py \
+            --profile reel \
+            --video /tmp/render-work/master.mp4 \
+            --report /tmp/render-work/qa-report.json \
+            --ci-quiet
+
+      - name: Upload story outputs
+        if: always()
+        run: |
+          if [ -f /tmp/render-work/master.mp4 ]; then
+            python3 pipeline/r2_storage.py put \
+              --file /tmp/render-work/master.mp4 \
+              --key "render-jobs/${{ inputs.job_id }}/output/master.mp4" \
+              --content-type video/mp4
+          fi
+          if [ -f /tmp/render-work/preview-grid.jpg ]; then
+            python3 pipeline/r2_storage.py put \
+              --file /tmp/render-work/preview-grid.jpg \
+              --key "render-jobs/${{ inputs.job_id }}/output/preview-grid.jpg" \
+              --content-type image/jpeg
+          fi
+          if [ -f /tmp/render-work/qa-report.json ]; then
+            python3 pipeline/r2_storage.py put \
+              --file /tmp/render-work/qa-report.json \
+              --key "render-jobs/${{ inputs.job_id }}/output/qa-report.json" \
+              --content-type application/json
+          fi
+
+      - name: Telegram preview
+        if: ${{ inputs.send_telegram }}
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_ADMIN_ID: ${{ secrets.TELEGRAM_ADMIN_ID }}
+        run: |
+          python3 pipeline/telegram_notify.py \
+            --video /tmp/render-work/master.mp4 \
+            --r2-key "render-jobs/${{ inputs.job_id }}/output/master.mp4" \
+            --job-id "${{ inputs.job_id }}" \
+            --engine raea \
+            --qa-report /tmp/render-work/qa-report.json \
+            --ci-quiet
+
+      - name: Wipe workspace
+        if: always()
+        run: rm -rf /tmp/render-work

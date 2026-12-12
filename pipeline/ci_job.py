@@ -139,6 +139,24 @@ def resolve_module_root(root: Path) -> Path:
     raise CiJobError("scene-frames.json not found under the provided root")
 
 
+def resolve_carousel_dir(root: Path) -> Path:
+    """Accept an unpacked bundle root or a carousel directory."""
+    root = Path(root).expanduser().resolve()
+    for candidate in (root / "carousel", root):
+        if (candidate / "edit.tsx").is_file():
+            return candidate.resolve()
+    raise CiJobError("edit.tsx not found under the provided root")
+
+
+def resolve_story_dir(root: Path) -> Path:
+    """Accept an unpacked bundle root or a story directory."""
+    root = Path(root).expanduser().resolve()
+    for candidate in (root / "story", root):
+        if (candidate / "build_story.py").is_file():
+            return candidate.resolve()
+    raise CiJobError("build_story.py not found under the provided root")
+
+
 def load_manifest(root: Path) -> dict:
     module_dir = resolve_module_root(root)
     for candidate in (module_dir / "_produccion" / "scene-frames.json",

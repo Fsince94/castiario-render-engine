@@ -1,22 +1,26 @@
 #!/usr/bin/env python3
 """Local dispatcher for the public render engine.
 
-Four subcommands::
+Six subcommands::
 
-    dispatch.py course <module-dir> [--scenes s1,s2] [--reuse-job <id>]
-    dispatch.py reel   <reel-dir>   [--quality high]
-    dispatch.py pull   <job-id> --dest <dir>
-    dispatch.py cleanup <job-id>
+    dispatch.py course   <module-dir> [--scenes s1,s2] [--reuse-job <id>]
+    dispatch.py reel     <reel-dir>   [--quality high]
+    dispatch.py carousel <carousel-dir> [--frames N]
+    dispatch.py story    <story-dir>  [--source-video <mp4>]
+    dispatch.py pull     <job-id> --dest <dir>
+    dispatch.py cleanup  <job-id>
 
-``course`` and ``reel`` pack the minimum source set, upload it to private R2 at
-``render-jobs/<job_id>/input.<ext>`` and trigger the matching GitHub Actions
-workflow. Nothing private enters Git or GitHub Artifacts.
+``course``, ``reel``, ``carousel``, and ``story`` pack the minimum source set,
+upload it to private R2 at ``render-jobs/<job_id>/input.<ext>`` and trigger the
+matching GitHub Actions workflow. Nothing private enters Git or GitHub
+Artifacts.
 
 Packing hygiene: rendered segments, masters, ``__pycache__``, ``.hyperframes``,
-``node_modules``, ``.git``, and the reel ``out/`` folder are always excluded.
-Absolute ``media`` symlinks are normalised to relative ``assets``, and a legacy
-``SFX_DIR`` reference is satisfied by bundling the SFX kit under
-``reel/_ci_sfx/earshot-film-kit``.
+``node_modules``, ``.git``, the reel/carousel ``out/`` folder, and carousel
+``media`` aliases are always excluded. Symlinks to the brand kit, fonts, and
+logos are dereferenced so every bundle is self-contained. Absolute ``media``
+symlinks are normalised to relative ``assets``, and legacy ``SFX_DIR``
+references are satisfied by bundling the SFX kit under ``_ci_sfx``.
 
 ``pull`` and ``cleanup`` talk to R2 only.
 """
@@ -50,6 +54,8 @@ DEFAULT_REF = "main"
 DEFAULT_API = "https://api.github.com"
 COURSE_WORKFLOW = "render-course.yml"
 REEL_WORKFLOW = "render-reel.yml"
+CAROUSEL_WORKFLOW = "render-carousel.yml"
+STORY_WORKFLOW = "render-story.yml"
 GITHUB_ENV_FILE = Path.home() / ".config" / "castiario" / "github.env"
 MIB = 1024 * 1024
 
@@ -67,7 +73,41 @@ REEL_SKIP_DIRS = {
 REEL_SKIP_SUFFIXES = {".mp4", ".pyc", ".pyo", ".tar.zst", ".tar.gz", ".part"}
 REEL_SKIP_NAMES = {"staged-container.json", ".DS_Store", "media"}
 
+CAROUSEL_SKIP_DIRS = {
+    "out", "media", "__pycache__", "node_modules", ".git", ".raea",
+    ".hyperframes", ".pytest_cache", ".venv", ".idea",
+}
+CAROUSEL_SKIP_SUFFIXES = {".mp4", ".pyc", ".pyo", ".tar.zst", ".tar.gz", ".part"}
+CAROUSEL_SKIP_NAMES = {"media", "staged-container.json", ".DS_Store", "Thumbs.db"}
+
+STORY_SKIP_DIRS = {
+    "out", "media", "__pycache__", ".git", ".raea", ".hyperframes",
+    ".pytest_cache", ".venv", ".idea", "_ci_source", "_ci_assets", "_ci_sfx",
+}
+STORY_SKIP_SUFFIXES = {".mp4", ".mov", ".mkv", ".pyc", ".pyo", ".tar.zst",
+                       ".tar.gz", ".part"}
+STORY_SKIP_NAMES = {".DS_Store", "Thumbs.db"}
+
 CI_SFX_ARCNAME = "reel/_ci_sfx/earshot-film-kit"
+CI_STORY_SFX_ARCNAME = "story/_ci_sfx/earshot-film-kit"
+CI_STORY_ASSETS_ARCNAME = "story/_ci_assets"
+CI_STORY_SOURCE_ARCNAME = "story/_ci_source/video.mp4"
+CAROUSEL_ARCNAME = "carousel"
+STORY_ARCNAME = "story"
+DEFAULT_CAROUSEL_FRAMES = 7
+STORY_SCRIPT_NAME = "build_story.py"
+
+_CAROUSEL_TOTAL_RE = re.compile(
+    r"^\s*(?:export\s+)?(?:const|let|var)\s+TOTAL\s*=\s*(\d+)\s*;?",
+    re.MULTILINE,
+)
+_STORY_ASSETS_RE = re.compile(
+    r'^ASSETS_ROOT\s*=\s*Path\("(?P<value>[^"]+)"\)', re.MULTILINE
+)
+_STORY_SOURCE_RE = re.compile(
+    r'^SOURCE_VIDEO\s*=\s*Path\("(?P<value>[^"]+)"\)', re.MULTILINE
+)
+STORY_VIDEO_SUFFIXES = (".mp4", ".mov", ".mkv", ".webm", ".m4v")
 
 
 class DispatchError(RuntimeError):
@@ -140,8 +180,9 @@ def build_course_file_list(module_dir: Path) -> list[tuple[str, Path]]:
     return entries
 
 
-def _walk_with_symlinks(base: Path):
+def _walk_with_symlinks(base: Path, skip_dirs: set[str] | None = None):
     """Yield regular files under ``base``, following symlinks without cycles."""
+    skip = REEL_SKIP_DIRS if skip_dirs is None else skip_dirs
     visited: set[str] = set()
     for root, dirnames, filenames in os.walk(base, followlinks=True):
         real_root = os.path.realpath(root)
@@ -149,7 +190,7 @@ def _walk_with_symlinks(base: Path):
             dirnames[:] = []
             continue
         visited.add(real_root)
-        dirnames[:] = sorted(d for d in dirnames if d not in REEL_SKIP_DIRS)
+        dirnames[:] = sorted(d for d in dirnames if d not in skip)
         for name in sorted(filenames):
             yield Path(root) / name
 
@@ -210,6 +251,159 @@ def detect_sfx_kit(reel_dir: Path, explicit: Path | None = None,
     return None
 
 
+def detect_carousel_frames(carousel_dir: Path) -> int | None:
+    """Read ``TOTAL = <N>`` from the carousel ``edit.tsx``."""
+    edit_path = Path(carousel_dir) / "edit.tsx"
+    if not edit_path.is_file():
+        return None
+    match = _CAROUSEL_TOTAL_RE.search(edit_path.read_text(encoding="utf-8"))
+    if not match:
+        return None
+    value = int(match.group(1))
+    return value if value > 0 else None
+
+
+def build_carousel_file_list(carousel_dir: Path) -> list[tuple[str, Path]]:
+    """Return ``(archive path, source path)`` pairs for a carousel project.
+
+    File and directory symlinks (``components/castiario-kit.tsx``,
+    ``components/tokens.ts``, ``assets/fonts``, ``assets/logos``,
+    ``assets/brand-icons``) are walked through so the bundle is fully
+    self-contained on GitHub Actions. The absolute ``media`` alias and the
+    local ``out/`` folder are always excluded.
+    """
+    carousel_dir = Path(carousel_dir).expanduser().resolve()
+    if not carousel_dir.is_dir():
+        raise DispatchError("carousel directory not found")
+    if not (carousel_dir / "edit.tsx").is_file():
+        raise DispatchError("edit.tsx not found in the carousel directory")
+
+    entries: list[tuple[str, Path]] = []
+    for path in _walk_with_symlinks(carousel_dir, CAROUSEL_SKIP_DIRS):
+        try:
+            relative = path.relative_to(carousel_dir)
+        except ValueError:
+            continue
+        if _skipped(relative, CAROUSEL_SKIP_DIRS, CAROUSEL_SKIP_SUFFIXES,
+                    CAROUSEL_SKIP_NAMES):
+            continue
+        entries.append((f"{CAROUSEL_ARCNAME}/{relative.as_posix()}", path))
+
+    if not entries:
+        raise DispatchError("carousel directory has no packable files")
+    return entries
+
+
+def story_references(text: str) -> set[str]:
+    """Return the shared asset folders a story script references."""
+    refs: set[str] = set()
+    if re.search(r"\bFONTS?_DIR\b|/fonts", text):
+        refs.add("fonts")
+    if re.search(r"\bBGM|bgm\.mp3|/bgm", text):
+        refs.add("bgm")
+    if re.search(r"\bICON|\blogos?\b|/logos?", text):
+        refs.add("logos")
+    return refs
+
+
+def detect_story_assets_root(story_dir: Path, text: str = "",
+                             explicit: Path | None = None) -> Path | None:
+    """Locate the shared Castiario assets tree used by a story script."""
+    candidates: list[Path] = []
+    if explicit is not None:
+        candidates.append(Path(explicit).expanduser())
+    env_value = os.environ.get("CASTIARIO_ASSETS_ROOT")
+    if env_value:
+        candidates.append(Path(env_value).expanduser())
+    candidates.append(Path(story_dir) / "_ci_assets")
+    match = _STORY_ASSETS_RE.search(text)
+    if match:
+        candidates.append(Path(match.group("value")).expanduser())
+    for candidate in candidates:
+        if candidate.is_dir() and any(candidate.iterdir()):
+            return candidate.resolve()
+    return None
+
+
+def detect_story_source_video(story_dir: Path, explicit: Path | None = None,
+                              text: str = "") -> Path | None:
+    """Locate the optional source clip a story script cuts from."""
+    candidates: list[Path] = []
+    if explicit is not None:
+        candidates.append(Path(explicit).expanduser())
+    env_value = os.environ.get("CASTIARIO_SOURCE_VIDEO")
+    if env_value:
+        candidates.append(Path(env_value).expanduser())
+    candidates.append(Path(story_dir) / "_ci_source" / "video.mp4")
+    match = _STORY_SOURCE_RE.search(text)
+    if match:
+        candidates.append(Path(match.group("value")).expanduser())
+    for candidate in candidates:
+        if candidate.is_file() and candidate.stat().st_size > 0:
+            return candidate.resolve()
+    return None
+
+
+def build_story_file_list(story_dir: Path, source_video: Path | None = None,
+                          assets_root: Path | None = None,
+                          sfx_dir: Path | None = None) -> list[tuple[str, Path]]:
+    """Return ``(archive path, source path)`` pairs for a story project.
+
+    Local ``build_story.py`` and ``assets/``/``components/`` travel as-is, an
+    optional source clip is rebased to ``story/_ci_source/video.mp4``, and the
+    shared Castiario fonts, logos, bgm, and SFX kit are bundled under
+    ``story/_ci_assets`` and ``story/_ci_sfx`` when the script references them.
+    """
+    story_dir = Path(story_dir).expanduser().resolve()
+    if not story_dir.is_dir():
+        raise DispatchError("story directory not found")
+    script_path = story_dir / STORY_SCRIPT_NAME
+    if not script_path.is_file():
+        raise DispatchError(f"{STORY_SCRIPT_NAME} not found in the story directory")
+    text = script_path.read_text(encoding="utf-8")
+
+    entries: list[tuple[str, Path]] = []
+    for path in _walk_with_symlinks(story_dir, STORY_SKIP_DIRS):
+        try:
+            relative = path.relative_to(story_dir)
+        except ValueError:
+            continue
+        if _skipped(relative, STORY_SKIP_DIRS, STORY_SKIP_SUFFIXES,
+                    STORY_SKIP_NAMES):
+            continue
+        entries.append((f"{STORY_ARCNAME}/{relative.as_posix()}", path))
+
+    video = detect_story_source_video(story_dir, source_video, text)
+    if video is not None:
+        entries.append((CI_STORY_SOURCE_ARCNAME, video))
+
+    root = detect_story_assets_root(story_dir, text, assets_root)
+    if root is not None:
+        for folder in sorted(story_references(text)):
+            shared = root / folder
+            if not shared.is_dir():
+                continue
+            for path in sorted(shared.rglob("*")):
+                if not path.is_file():
+                    continue
+                relative = path.relative_to(shared).as_posix()
+                entries.append(
+                    (f"{CI_STORY_ASSETS_ARCNAME}/{folder}/{relative}", path)
+                )
+
+    kit = detect_sfx_kit(story_dir, sfx_dir, text)
+    if kit is not None:
+        for path in sorted(kit.rglob("*")):
+            if not path.is_file():
+                continue
+            relative = path.relative_to(kit).as_posix()
+            entries.append((f"{CI_STORY_SFX_ARCNAME}/{relative}", path))
+
+    if not entries:
+        raise DispatchError("story directory has no packable files")
+    return entries
+
+
 def media_symlink_status(reel_dir: Path) -> str:
     """Describe what :func:`normalize_media_symlink` would do, read only."""
     reel_dir = Path(reel_dir)
@@ -253,6 +447,12 @@ def normalize_media_symlink(reel_dir: Path, apply: bool = True) -> str:
     return "skipped:not-a-symlink"
 
 
+def _add_dereferenced(tar: tarfile.TarFile, source: Path, arcname: str) -> None:
+    """Store file contents, never a symlink, so bundles stay self-contained."""
+    tar.dereference = True
+    tar.add(str(source), arcname=arcname, recursive=False)
+
+
 def pack_bundle(entries: list[tuple[str, Path]], out_path: Path) -> Path:
     """Write ``entries`` to ``out_path``; fall back to ``.tar.gz`` without zstd."""
     out_path = Path(out_path).expanduser().resolve()
@@ -265,14 +465,14 @@ def pack_bundle(entries: list[tuple[str, Path]], out_path: Path) -> Path:
     if suffix == ".tar.gz":
         with tarfile.open(out_path, "w:gz") as tar:
             for arcname, source in entries:
-                tar.add(str(source), arcname=arcname, recursive=False)
+                _add_dereferenced(tar, source, arcname)
         return out_path
 
     with tempfile.TemporaryDirectory(prefix="castiario-pack-") as tmp_dir:
         tar_path = Path(tmp_dir) / "bundle.tar"
         with tarfile.open(tar_path, "w") as tar:
             for arcname, source in entries:
-                tar.add(str(source), arcname=arcname, recursive=False)
+                _add_dereferenced(tar, source, arcname)
         proc = subprocess.run(
             ["zstd", "-q", "-3", "-T0", "-o", str(out_path), str(tar_path)],
             capture_output=True, text=True,
@@ -456,6 +656,118 @@ def command_reel(args: argparse.Namespace) -> int:
     return 0
 
 
+def command_carousel(args: argparse.Namespace) -> int:
+    carousel_dir = Path(args.carousel_dir).expanduser().resolve()
+    if not (carousel_dir / "edit.tsx").is_file():
+        raise DispatchError("edit.tsx not found in the carousel directory")
+    detected = detect_carousel_frames(carousel_dir)
+    frames = args.frames or detected or DEFAULT_CAROUSEL_FRAMES
+    if frames < 1:
+        raise DispatchError("frames must be a positive integer")
+    media_action = normalize_media_symlink(
+        carousel_dir, apply=not (args.dry_run or args.pack_only))
+    entries = build_carousel_file_list(carousel_dir)
+    job_id = args.job_id or make_job_id("carousel")
+    bundle = Path(args.pack_only) if args.pack_only else (
+        Path(tempfile.gettempdir()) / f"castiario-{job_id}.tar.zst")
+    source = "edit.tsx TOTAL" if detected else "default"
+
+    if args.dry_run:
+        _print_plan("carousel", job_id, [f"slide-01..{frames:02d}"], entries,
+                    bundle, CAROUSEL_WORKFLOW, args.repo, args.ref)
+        print(f"frames      {frames} ({source})")
+        print(f"media       {media_action}")
+        print("dry-run     no upload, no dispatch")
+        return 0
+
+    packed = pack_bundle(entries, bundle)
+    if args.pack_only:
+        print(f"bundle      {packed}  {packed.stat().st_size / MIB:.2f} MiB")
+        print(f"entries     {len(entries)}")
+        print(f"frames      {frames} ({source})")
+        print(f"media       {media_action}")
+        return 0
+
+    client = r2_storage.R2Client.from_env(args.env_file)
+    key = f"render-jobs/{job_id}/input.{bundle_ext(packed)}"
+    info = client.put_file(packed, key, content_type="application/octet-stream")
+    token = load_github_token(args.github_env_file)
+    dispatch_workflow(
+        args.repo, CAROUSEL_WORKFLOW, args.ref,
+        {
+            "job_id": job_id,
+            "archive_ext": bundle_ext(packed),
+            "frames": str(frames),
+            "send_telegram": "false" if args.no_telegram else "true",
+        },
+        token,
+    )
+    _print_plan("carousel", job_id, [f"slide-01..{frames:02d}"], entries,
+                packed, CAROUSEL_WORKFLOW, args.repo, args.ref)
+    print(f"frames      {frames} ({source})")
+    print(f"media       {media_action}")
+    print(f"uploaded    {info['size'] / MIB:.2f} MiB sha256={info['sha256'][:12]}")
+    print(f"pull        python3 pipeline/dispatch.py pull {job_id} --dest renders/{job_id}")
+    print(f"cleanup     python3 pipeline/dispatch.py cleanup {job_id}")
+    return 0
+
+
+def command_story(args: argparse.Namespace) -> int:
+    story_dir = Path(args.story_dir).expanduser().resolve()
+    if not (story_dir / STORY_SCRIPT_NAME).is_file():
+        raise DispatchError(f"{STORY_SCRIPT_NAME} not found in the story directory")
+    entries = build_story_file_list(
+        story_dir, args.source_video, args.assets_root, args.sfx_dir)
+    job_id = args.job_id or make_job_id("story")
+    bundle = Path(args.pack_only) if args.pack_only else (
+        Path(tempfile.gettempdir()) / f"castiario-{job_id}.tar.zst")
+    source_bundled = any(arc == CI_STORY_SOURCE_ARCNAME for arc, _ in entries)
+    assets_bundled = any(arc.startswith(CI_STORY_ASSETS_ARCNAME)
+                         for arc, _ in entries)
+    sfx_bundled = any(arc.startswith(CI_STORY_SFX_ARCNAME) for arc, _ in entries)
+
+    if args.dry_run:
+        _print_plan("story", job_id, ["story"], entries, bundle,
+                    STORY_WORKFLOW, args.repo, args.ref)
+        print(f"source      {'bundled' if source_bundled else 'not referenced'}")
+        print(f"assets      {'bundled' if assets_bundled else 'not referenced'}")
+        print(f"sfx kit     {'bundled' if sfx_bundled else 'not referenced'}")
+        print("dry-run     no upload, no dispatch")
+        return 0
+
+    packed = pack_bundle(entries, bundle)
+    if args.pack_only:
+        print(f"bundle      {packed}  {packed.stat().st_size / MIB:.2f} MiB")
+        print(f"entries     {len(entries)}")
+        print(f"source      {'bundled' if source_bundled else 'not referenced'}")
+        print(f"assets      {'bundled' if assets_bundled else 'not referenced'}")
+        print(f"sfx kit     {'bundled' if sfx_bundled else 'not referenced'}")
+        return 0
+
+    client = r2_storage.R2Client.from_env(args.env_file)
+    key = f"render-jobs/{job_id}/input.{bundle_ext(packed)}"
+    info = client.put_file(packed, key, content_type="application/octet-stream")
+    token = load_github_token(args.github_env_file)
+    dispatch_workflow(
+        args.repo, STORY_WORKFLOW, args.ref,
+        {
+            "job_id": job_id,
+            "archive_ext": bundle_ext(packed),
+            "send_telegram": "false" if args.no_telegram else "true",
+        },
+        token,
+    )
+    _print_plan("story", job_id, ["story"], entries, packed,
+                STORY_WORKFLOW, args.repo, args.ref)
+    print(f"source      {'bundled' if source_bundled else 'not referenced'}")
+    print(f"assets      {'bundled' if assets_bundled else 'not referenced'}")
+    print(f"sfx kit     {'bundled' if sfx_bundled else 'not referenced'}")
+    print(f"uploaded    {info['size'] / MIB:.2f} MiB sha256={info['sha256'][:12]}")
+    print(f"pull        python3 pipeline/dispatch.py pull {job_id} --dest renders/{job_id}")
+    print(f"cleanup     python3 pipeline/dispatch.py cleanup {job_id}")
+    return 0
+
+
 # --------------------------------------------------------------------------- #
 # pull / cleanup
 # --------------------------------------------------------------------------- #
@@ -464,31 +776,41 @@ def command_pull(args: argparse.Namespace) -> int:
     dest = Path(args.dest).expanduser().resolve()
     dest.mkdir(parents=True, exist_ok=True)
     base = f"render-jobs/{args.job_id}/output"
+    prefix = f"{base}/"
 
-    master_key = f"{base}/master.mp4"
-    if client.head(master_key) is None:
-        raise DispatchError(f"master.mp4 not found for job {args.job_id}")
-    info = client.get_file(master_key, dest / "master.mp4")
-    print(f"master      {dest / 'master.mp4'}  {info['size'] / MIB:.2f} MiB")
+    objects = client.list_objects(prefix)
+    if not objects:
+        # Backward compatibility for jobs whose only output is the master.
+        master_key = f"{base}/master.mp4"
+        if client.head(master_key) is None:
+            raise DispatchError(f"no outputs found for job {args.job_id}")
+        info = client.get_file(master_key, dest / "master.mp4")
+        print(f"master      {dest / 'master.mp4'}  {info['size'] / MIB:.2f} MiB")
+        return 0
 
+    downloaded: list[str] = []
+    for entry in objects:
+        key = entry["key"]
+        if not key.startswith(prefix):
+            continue
+        relative = key[len(prefix):]
+        if not relative or relative.endswith("/"):
+            continue
+        target = dest / relative
+        info = client.get_file(key, target)
+        downloaded.append(relative)
+        if relative == "master.mp4":
+            print(f"master      {target}  {info['size'] / MIB:.2f} MiB")
+        elif relative == "preview.mp4":
+            print(f"preview     {target}  {info['size'] / MIB:.2f} MiB")
+
+    print(f"outputs     {len(downloaded)} files")
     if args.include_report:
-        report_key = f"{base}/qa-report.json"
-        if client.head(report_key) is not None:
-            client.get_file(report_key, dest / "qa-report.json")
-            print(f"report      {dest / 'qa-report.json'}")
-        else:
-            print("report      missing")
-
+        state = "included" if "qa-report.json" in downloaded else "missing"
+        print(f"report      {state}")
     if args.include_keyframes:
-        prefix = f"{base}/keyframes/"
-        objects = client.list_objects(prefix)
-        if not objects:
-            print("keyframes   missing")
-        for entry in objects:
-            relative = entry["key"][len(prefix):]
-            target = dest / "keyframes" / relative
-            client.get_file(entry["key"], target)
-        print(f"keyframes   {len(objects)} files")
+        count = sum(1 for name in downloaded if name.startswith("keyframes/"))
+        print(f"keyframes   {count} files")
     return 0
 
 
@@ -554,6 +876,44 @@ def build_parser() -> argparse.ArgumentParser:
                       help="git ref (overrides the global flag)")
     _common(reel)
 
+    carousel = sub.add_parser("carousel", help="dispatch a 4:5 carousel render")
+    carousel.add_argument("carousel_dir", type=Path)
+    carousel.add_argument("--frames", type=int, default=None,
+                          help="number of slides (default: TOTAL from edit.tsx)")
+    carousel.add_argument("--job-id", default="",
+                          help="explicit job ID (default: generated)")
+    carousel.add_argument("--pack-only", default="",
+                          help="write the bundle and stop")
+    carousel.add_argument("--dry-run", action="store_true",
+                          help="plan only, no network")
+    carousel.add_argument("--no-telegram", action="store_true")
+    carousel.add_argument("--repo", default=argparse.SUPPRESS,
+                          help="GitHub repository (overrides the global flag)")
+    carousel.add_argument("--ref", default=argparse.SUPPRESS,
+                          help="git ref (overrides the global flag)")
+    _common(carousel)
+
+    story = sub.add_parser("story", help="dispatch a 9:16 story render")
+    story.add_argument("story_dir", type=Path)
+    story.add_argument("--source-video", type=Path, default=None,
+                       help="source clip bundled as _ci_source/video.mp4")
+    story.add_argument("--assets-root", type=Path, default=None,
+                       help="shared Castiario assets tree to bundle")
+    story.add_argument("--sfx-dir", type=Path, default=None,
+                       help="SFX kit to bundle as _ci_sfx/earshot-film-kit")
+    story.add_argument("--job-id", default="",
+                       help="explicit job ID (default: generated)")
+    story.add_argument("--pack-only", default="",
+                       help="write the bundle and stop")
+    story.add_argument("--dry-run", action="store_true",
+                       help="plan only, no network")
+    story.add_argument("--no-telegram", action="store_true")
+    story.add_argument("--repo", default=argparse.SUPPRESS,
+                       help="GitHub repository (overrides the global flag)")
+    story.add_argument("--ref", default=argparse.SUPPRESS,
+                       help="git ref (overrides the global flag)")
+    _common(story)
+
     pull = sub.add_parser("pull", help="download finished artefacts from R2")
     pull.add_argument("job_id")
     pull.add_argument("--dest", type=Path, required=True)
@@ -576,6 +936,10 @@ def main(argv: list[str] | None = None) -> int:
         return command_course(args)
     if args.command == "reel":
         return command_reel(args)
+    if args.command == "carousel":
+        return command_carousel(args)
+    if args.command == "story":
+        return command_story(args)
     if args.command == "pull":
         return command_pull(args)
     if args.command == "cleanup":
