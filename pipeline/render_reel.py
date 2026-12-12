@@ -285,7 +285,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--quality", default="high", choices=QUALITY_CHOICES,
                         help="raea render quality (default: high)")
     parser.add_argument("--skip-check", action="store_true",
-                        help="skip 'raea check edit.tsx --quick'")
+                        help="skip 'raea check edit.tsx'")
     parser.add_argument("--ci-quiet", action="store_true",
                         help="print sanitized, path-free progress lines")
     return parser
@@ -308,9 +308,9 @@ def main(argv: list[str] | None = None) -> int:
         print("audio   master-audio.wav ready")
 
     if not args.skip_check:
-        run_cmd(["raea", "check", "edit.tsx", "--quick"], reel_dir, "raea check")
+        run_cmd(["raea", "check", "edit.tsx"], reel_dir, "raea check")
         if not args.ci_quiet:
-            print("check   raea check --quick passed")
+            print("check   raea check passed")
 
     with tempfile.TemporaryDirectory(prefix="castiario-reel-") as tmp_dir_str:
         tmp_dir = Path(tmp_dir_str)

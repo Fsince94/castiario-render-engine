@@ -29,7 +29,7 @@ on:
           - high
           - master
       skip_check:
-        description: Skip "raea check edit.tsx --quick"
+        description: Skip "raea check edit.tsx"
         required: false
         default: false
         type: boolean
