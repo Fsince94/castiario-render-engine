@@ -59,6 +59,9 @@ jobs:
     runs-on: ubuntu-latest
     env:
       VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+      VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+      LIBGL_ALWAYS_SOFTWARE: "1"
+      GALLIUM_DRIVER: llvmpipe
     steps:
       - name: Check out engine
         uses: actions/checkout@v4
@@ -71,13 +74,17 @@ jobs:
       - name: Install system packages
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg zstd mesa-vulkan-drivers vulkan-tools xvfb
+          sudo apt-get install -y -qq \
+            ffmpeg zstd \
+            libvulkan1 libvulkan-dev mesa-vulkan-drivers vulkan-tools \
+            libegl1 libgl1 libgles2 libgl1-mesa-dri libgbm1 \
+            libxkbcommon0 libwayland-client0 xvfb
 
       - name: Restore RAEA toolchain
         uses: actions/cache@v4
         with:
           path: ~/.raea
-          key: raea-linux-x64-0.1.9
+          key: raea-linux-x64-v2
           restore-keys: |
             raea-linux-x64-
 
@@ -93,9 +100,11 @@ jobs:
           echo "$HOME/.raea/bin" >> "$GITHUB_PATH"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Verify RAEA
+      - name: Verify RAEA and software Vulkan
         run: |
           raea --version
+          ls -la /usr/share/vulkan/icd.d/
+          vulkaninfo --summary 2>&1 | head -n 30 || true
 
       - name: Download input bundle
         run: |
@@ -119,7 +128,8 @@ jobs:
           if [ "$SKIP_CHECK" = "true" ]; then
             CHECK_FLAG="--skip-check"
           fi
-          python3 pipeline/render_reel.py \
+          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" \
+            python3 pipeline/render_reel.py \
             --reel-dir /tmp/render-work/reel \
             --out /tmp/render-work/master.mp4 \
             --keyframes-dir /tmp/render-work/keyframes \
