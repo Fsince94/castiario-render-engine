@@ -1,0 +1,886 @@
+#!/usr/bin/env python3
+"""Offline test suite for the Castiario render engine.
+
+Nothing here touches the network, R2, GitHub, or Telegram. Media tests build a
+tiny synthetic clip with ffmpeg when it is available and skip otherwise.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import urllib.parse
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+PIPELINE = ROOT / "pipeline"
+WORKFLOWS = ROOT / ".github" / "workflows"
+sys.path.insert(0, str(PIPELINE))
+
+import assemble_master  # noqa: E402
+import ci_job  # noqa: E402
+import dispatch  # noqa: E402
+import qa_media  # noqa: E402
+import r2_storage  # noqa: E402
+import render_reel  # noqa: E402
+import render_scene  # noqa: E402
+import telegram_notify  # noqa: E402
+
+FIXED_NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+ACCESS_KEY = "AKIAEXAMPLEACCESS"
+SECRET_KEY = "exampleSecretKeyThatMustNeverLeak"
+ENDPOINT = "https://account123.r2.cloudflarestorage.com"
+BUCKET = "castiario-render-private"
+
+
+def quote(value: str) -> str:
+    return urllib.parse.quote(value, safe="-_.~")
+
+
+class TempDirTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="render-engine-test-")
+        self.tmp = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+
+# --------------------------------------------------------------------------- #
+# r2_storage
+# --------------------------------------------------------------------------- #
+class SigV4Tests(unittest.TestCase):
+    def test_signing_key_matches_manual_hmac_chain(self) -> None:
+        date_stamp = "20260102"
+        expected = hmac.new(
+            hmac.new(
+                hmac.new(
+                    hmac.new(("AWS4" + SECRET_KEY).encode(), date_stamp.encode(),
+                             hashlib.sha256).digest(),
+                    b"auto", hashlib.sha256).digest(),
+                b"s3", hashlib.sha256).digest(),
+            b"aws4_request", hashlib.sha256).digest()
+        self.assertEqual(
+            r2_storage.sigv4_signing_key(SECRET_KEY, date_stamp), expected
+        )
+
+    def test_canonical_uri_encodes_key_and_handles_bucket_level(self) -> None:
+        self.assertEqual(
+            r2_storage.canonical_uri("bucket", "render-jobs/a b/c.mp4"),
+            "/bucket/render-jobs/a%20b/c.mp4",
+        )
+        self.assertEqual(r2_storage.canonical_uri("bucket", ""), "/bucket")
+
+    def test_canonical_query_sorts_and_encodes_once(self) -> None:
+        query = r2_storage.canonical_query(
+            [("prefix", "a/b c"), ("list-type", "2"), ("prefix", "a") ]
+        )
+        self.assertEqual(query, "list-type=2&prefix=a&prefix=a%2Fb%20c")
+
+    def test_sign_request_is_deterministic_and_well_formed(self) -> None:
+        signer = r2_storage.SigV4Signer(ACCESS_KEY, SECRET_KEY)
+        headers, query = signer.sign_request(
+            "PUT", "host.example", "/bucket/key.mp4",
+            {"content-length": "3", "content-type": "video/mp4"},
+            r2_storage.EMPTY_PAYLOAD_SHA256, now=FIXED_NOW,
+        )
+        self.assertEqual(query, "")
+        self.assertEqual(headers["x-amz-date"], "20260102T030405Z")
+        self.assertEqual(headers["host"], "host.example")
+        signed = headers["authorization"].split("SignedHeaders=")[1].split(",")[0]
+        self.assertEqual(signed, ";".join(sorted(signed.split(";"))))
+        scope = headers["authorization"].split("Credential=")[1].split(",")[0]
+        self.assertEqual(scope, f"{ACCESS_KEY}/20260102/auto/s3/aws4_request")
+        self.assertIn("Signature=", headers["authorization"])
+        self.assertEqual(len(headers["authorization"].rsplit("Signature=", 1)[1]), 64)
+
+        canonical = r2_storage.build_canonical_request(
+            "PUT", "/bucket/key.mp4", "", {
+                "host": "host.example",
+                "content-length": "3",
+                "content-type": "video/mp4",
+                "x-amz-content-sha256": r2_storage.EMPTY_PAYLOAD_SHA256,
+                "x-amz-date": "20260102T030405Z",
+            }, r2_storage.EMPTY_PAYLOAD_SHA256,
+        )
+        string_to_sign = signer.string_to_sign(
+            "20260102T030405Z", f"20260102/auto/s3/aws4_request", canonical
+        )
+        expected = hmac.new(
+            r2_storage.sigv4_signing_key(SECRET_KEY, "20260102"),
+            string_to_sign.encode(), hashlib.sha256,
+        ).hexdigest()
+        self.assertEqual(headers["authorization"].rsplit("Signature=", 1)[1], expected)
+
+    def test_presign_get_matches_independent_computation(self) -> None:
+        url = r2_storage.presign_get_url(
+            ENDPOINT, BUCKET, "render-jobs/job-1/output/master.mp4",
+            ACCESS_KEY, SECRET_KEY, expires=3600, now=FIXED_NOW,
+        )
+        uri = "/castiario-render-private/render-jobs/job-1/output/master.mp4"
+        host = "account123.r2.cloudflarestorage.com"
+        scope = "20260102/auto/s3/aws4_request"
+        params = {
+            "X-Amz-Algorithm": "AWS4-HMAC-SHA256",
+            "X-Amz-Credential": f"{ACCESS_KEY}/{scope}",
+            "X-Amz-Date": "20260102T030405Z",
+            "X-Amz-Expires": "3600",
+            "X-Amz-SignedHeaders": "host",
+        }
+        query = "&".join(
+            f"{quote(name)}={quote(value)}" for name, value in sorted(params.items())
+        )
+        canonical = "\n".join(
+            ["GET", uri, query, f"host:{host}\n", "host", "UNSIGNED-PAYLOAD"]
+        )
+        string_to_sign = "\n".join([
+            "AWS4-HMAC-SHA256", "20260102T030405Z", scope,
+            hashlib.sha256(canonical.encode()).hexdigest(),
+        ])
+        signature = hmac.new(
+            r2_storage.sigv4_signing_key(SECRET_KEY, "20260102"),
+            string_to_sign.encode(), hashlib.sha256,
+        ).hexdigest()
+        expected = f"{ENDPOINT}{uri}?{query}&X-Amz-Signature={signature}"
+        self.assertEqual(url, expected)
+        self.assertIn("X-Amz-Signature=", url)
+
+    def test_presign_rejects_invalid_expiry(self) -> None:
+        signer = r2_storage.SigV4Signer(ACCESS_KEY, SECRET_KEY)
+        with self.assertRaises(r2_storage.R2Error):
+            signer.presign_get("https", "host", "/bucket/key", expires=0)
+        with self.assertRaises(r2_storage.R2Error):
+            signer.presign_get("https", "host", "/bucket/key", expires=10 ** 9)
+
+    def test_redaction_removes_secrets_and_query_strings(self) -> None:
+        r2_storage.register_secret(SECRET_KEY)
+        message = (
+            f"failed for {SECRET_KEY} at "
+            "https://host/bucket/key?X-Amz-Signature=deadbeef&X-Amz-Credential=abc"
+        )
+        cleaned = r2_storage.redact(message)
+        self.assertNotIn(SECRET_KEY, cleaned)
+        self.assertNotIn("deadbeef", cleaned)
+        self.assertNotIn("X-Amz-Signature", cleaned)
+        self.assertIn("?<redacted>", cleaned)
+
+    def test_env_resolution_prefers_environment(self) -> None:
+        env_file = Path(tempfile.mkdtemp()) / "prod.env"
+        env_file.write_text(
+            "R2_ENDPOINT=from-file\nR2_BUCKET=file-bucket\n"
+            "R2_ACCESS_KEY_ID=file-key\nR2_SECRET_ACCESS_KEY=file-secret\n",
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {"R2_BUCKET": "env-bucket"}, clear=False):
+            values = r2_storage.resolve_env(r2_storage.REQUIRED_KEYS, env_file)
+        self.assertEqual(values["R2_BUCKET"], "env-bucket")
+        self.assertEqual(values["R2_ENDPOINT"], "from-file")
+        shutil.rmtree(env_file.parent, ignore_errors=True)
+
+    def test_config_reports_missing_credentials(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {}, clear=True):
+                with self.assertRaises(r2_storage.R2Error):
+                    r2_storage.R2Config.from_env(Path(tmp) / "missing.env")
+
+
+# --------------------------------------------------------------------------- #
+# fixtures
+# --------------------------------------------------------------------------- #
+def make_course_module(root: Path, scenes: list[str] | None = None) -> Path:
+    scenes = scenes or ["scene-01-intro", "scene-02-body"]
+    module = root / "05-test-module"
+    prod = module / "_produccion"
+    hf = prod / "proyecto-hyperframes"
+    (hf / "assets" / "audio").mkdir(parents=True)
+    (hf / "assets" / "bgm").mkdir(parents=True)
+    (hf / "compositions").mkdir(parents=True)
+    (hf / "index.html").write_text("<html>index</html>\n", encoding="utf-8")
+    (hf / "assets" / "audio" / "voiceover.mp3").write_bytes(b"vo")
+    (hf / "assets" / "bgm" / "bgm.mp3").write_bytes(b"bgm")
+    (hf / "assets" / "audio" / "sfx-bed.mp3").write_bytes(b"bed")
+    (hf / ".hyperframes" / "cache").mkdir(parents=True)
+    (hf / ".hyperframes" / "cache" / "chromium.bin").write_bytes(b"cache")
+    for scene in scenes:
+        (hf / "compositions" / f"{scene}.html").write_text("<html></html>", encoding="utf-8")
+    (prod / "renders").mkdir(parents=True)
+    (prod / "renders" / f"{scenes[0]}.video.mp4").write_bytes(b"not-a-real-mp4")
+    (prod / "__pycache__").mkdir()
+    (prod / "__pycache__" / "x.pyc").write_bytes(b"pyc")
+    (prod / "guion-maestro.md").write_text("script", encoding="utf-8")
+    (module / "master.mp4").write_bytes(b"master")
+    manifest = {
+        "fps": 30,
+        "module_title": "Test Module",
+        "total_duration_s": 60.0,
+        "scenes": [
+            {
+                "index": index + 1,
+                "scene": scene,
+                "start_s": index * 30.0,
+                "end_s": (index + 1) * 30.0,
+                "duration_s": 30.0,
+                "start_frame": index * 900,
+                "end_frame": (index + 1) * 900,
+                "frame_count": 900,
+            }
+            for index, scene in enumerate(scenes)
+        ],
+    }
+    (prod / "scene-frames.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return module
+
+
+def make_reel_project(root: Path, with_sfx: bool = True) -> tuple[Path, Path]:
+    external = root / "external-assets"
+    (external / "fonts").mkdir(parents=True)
+    (external / "fonts" / "montserrat-400.ttf").write_bytes(b"font")
+
+    reel = root / "reel-project"
+    (reel / "assets" / "audio").mkdir(parents=True)
+    (reel / "assets" / "bgm").mkdir(parents=True)
+    (reel / "assets" / "audio" / "voiceover.mp3").write_bytes(b"vo")
+    (reel / "assets" / "bgm" / "bgm.mp3").write_bytes(b"bgm")
+    (reel / "assets" / "fonts").symlink_to(external / "fonts", target_is_directory=True)
+    (reel / "media").symlink_to(reel / "assets", target_is_directory=True)
+    (reel / "out").mkdir()
+    (reel / "out" / "final.mp4").write_bytes(b"mp4")
+    (reel / "staged-container.json").write_text("{}", encoding="utf-8")
+    (reel / "__pycache__").mkdir()
+    (reel / "__pycache__" / "x.pyc").write_bytes(b"pyc")
+    (reel / "edit.tsx").write_text("export default 1;\n", encoding="utf-8")
+    (reel / "timeline.json").write_text('{"total_duration_s": 60.0}', encoding="utf-8")
+    (reel / "mix_audio.py").write_text(
+        'from pathlib import Path\n'
+        'SFX_DIR = Path("' + str(root / "missing-kit") + '")\n',
+        encoding="utf-8",
+    )
+
+    kit = root / "sfx-kit"
+    (kit / "nested").mkdir(parents=True)
+    (kit / "impact.wav").write_bytes(b"wav")
+    (kit / "nested" / "slide.wav").write_bytes(b"wav")
+    return reel, kit
+
+
+# --------------------------------------------------------------------------- #
+# dispatch packing
+# --------------------------------------------------------------------------- #
+class PackingTests(TempDirTestCase):
+    def test_course_list_excludes_render_artefacts_and_caches(self) -> None:
+        module = make_course_module(self.tmp)
+        entries = dispatch.build_course_file_list(module)
+        arcs = [arc for arc, _ in entries]
+        self.assertIn("module/_produccion/scene-frames.json", arcs)
+        self.assertIn("module/_produccion/proyecto-hyperframes/index.html", arcs)
+        self.assertIn("module/_produccion/guion-maestro.md", arcs)
+        self.assertFalse(any("/renders/" in arc for arc in arcs))
+        self.assertFalse(any("__pycache__" in arc for arc in arcs))
+        self.assertFalse(any(".hyperframes" in arc for arc in arcs))
+        self.assertFalse(any(arc.endswith(".mp4") for arc in arcs))
+        self.assertFalse(any(arc.endswith(".pyc") for arc in arcs))
+
+    def test_course_pack_round_trip_gzip(self) -> None:
+        module = make_course_module(self.tmp)
+        entries = dispatch.build_course_file_list(module)
+        bundle = self.tmp / "bundle.tar.gz"
+        packed = dispatch.pack_bundle(entries, bundle)
+        self.assertEqual(packed.suffix, ".gz")
+        dest = self.tmp / "unpacked"
+        members = ci_job.unpack_archive(packed, dest)
+        self.assertTrue(members)
+        self.assertTrue((dest / "module" / "_produccion" / "scene-frames.json").is_file())
+        self.assertTrue((dest / "module" / "_produccion" / "proyecto-hyperframes"
+                         / "index.html").is_file())
+        self.assertFalse((dest / "module" / "_produccion" / "renders").exists())
+        self.assertEqual(
+            (dest / "module" / "_produccion" / "guion-maestro.md").read_text(encoding="utf-8"),
+            "script",
+        )
+
+    @unittest.skipUnless(shutil.which("zstd"), "zstd is not installed")
+    def test_course_pack_round_trip_zstd(self) -> None:
+        module = make_course_module(self.tmp)
+        entries = dispatch.build_course_file_list(module)
+        packed = dispatch.pack_bundle(entries, self.tmp / "bundle.tar.zst")
+        self.assertTrue(str(packed).endswith(".tar.zst"))
+        dest = self.tmp / "unpacked-zst"
+        ci_job.unpack_archive(packed, dest)
+        self.assertTrue((dest / "module" / "_produccion" / "scene-frames.json").is_file())
+
+    def test_zstd_falls_back_to_gzip_when_unavailable(self) -> None:
+        module = make_course_module(self.tmp)
+        entries = dispatch.build_course_file_list(module)
+        with mock.patch("dispatch.shutil.which", return_value=None):
+            packed = dispatch.pack_bundle(entries, self.tmp / "bundle.tar.zst")
+        self.assertTrue(str(packed).endswith(".tar.gz"))
+        dest = self.tmp / "fallback"
+        ci_job.unpack_archive(packed, dest)
+        self.assertFalse((dest / "module" / "master.mp4").exists())
+
+    def test_reel_normalizes_absolute_media_symlink(self) -> None:
+        reel, _ = make_reel_project(self.tmp)
+        self.assertEqual(dispatch.media_symlink_status(reel), "would-normalize:media->assets")
+        action = dispatch.normalize_media_symlink(reel)
+        self.assertEqual(action, "normalized:media->assets")
+        self.assertEqual(os.readlink(reel / "media"), "assets")
+        self.assertEqual(dispatch.normalize_media_symlink(reel), "already-relative")
+
+    def test_reel_list_dereferences_symlinks_and_excludes_out(self) -> None:
+        reel, kit = make_reel_project(self.tmp)
+        dispatch.normalize_media_symlink(reel)
+        entries = dispatch.build_reel_file_list(reel, sfx_dir=kit)
+        arcs = [arc for arc, _ in entries]
+        self.assertIn("reel/edit.tsx", arcs)
+        self.assertIn("reel/assets/audio/voiceover.mp3", arcs)
+        self.assertIn("reel/assets/fonts/montserrat-400.ttf", arcs)
+        self.assertIn("reel/_ci_sfx/earshot-film-kit/impact.wav", arcs)
+        self.assertIn("reel/_ci_sfx/earshot-film-kit/nested/slide.wav", arcs)
+        self.assertFalse(any(arc.startswith("reel/out/") for arc in arcs))
+        self.assertFalse(any(arc.endswith(".mp4") for arc in arcs))
+        self.assertFalse(any("staged-container.json" in arc for arc in arcs))
+        self.assertFalse(any(arc == "reel/media" for arc in arcs))
+        self.assertFalse(any("__pycache__" in arc for arc in arcs))
+
+    def test_reel_pack_round_trip(self) -> None:
+        reel, kit = make_reel_project(self.tmp)
+        dispatch.normalize_media_symlink(reel)
+        entries = dispatch.build_reel_file_list(reel, sfx_dir=kit)
+        packed = dispatch.pack_bundle(entries, self.tmp / "reel.tar.gz")
+        dest = self.tmp / "reel-out"
+        ci_job.unpack_archive(packed, dest)
+        self.assertEqual((dest / "reel" / "edit.tsx").read_text(encoding="utf-8"),
+                         "export default 1;\n")
+        self.assertTrue((dest / "reel" / "assets" / "fonts" / "montserrat-400.ttf").is_file())
+        self.assertTrue((dest / "reel" / "_ci_sfx" / "earshot-film-kit"
+                         / "impact.wav").is_file())
+        self.assertFalse((dest / "reel" / "out").exists())
+        self.assertFalse((dest / "reel" / "media").exists())
+
+    def test_entries_size_sums_sources(self) -> None:
+        module = make_course_module(self.tmp)
+        entries = dispatch.build_course_file_list(module)
+        total = dispatch.entries_size(entries)
+        self.assertGreater(total, 0)
+        self.assertEqual(total, sum(path.stat().st_size for _, path in entries))
+
+    def test_job_ids_are_opaque_and_unique(self) -> None:
+        first = dispatch.make_job_id("course")
+        second = dispatch.make_job_id("course")
+        self.assertNotEqual(first, second)
+        self.assertTrue(first.startswith("course-"))
+        for token in ("05-apps", "redes", "castiario"):
+            self.assertNotIn(token, first.lower())
+
+
+# --------------------------------------------------------------------------- #
+# ci_job planning
+# --------------------------------------------------------------------------- #
+class PlanCourseTests(TempDirTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.module = make_course_module(self.tmp, ["s1", "s2", "s3"])
+
+    def test_all_scenes_when_selection_is_empty(self) -> None:
+        plan = ci_job.plan_course(self.module)
+        self.assertEqual(plan["scenes"], ["s1", "s2", "s3"])
+        self.assertEqual(plan["scene_count"], 3)
+        self.assertEqual(plan["matrix"]["include"][0], {"scene": "s1", "frames": 900})
+        self.assertEqual(plan["module_slug"], "05-test-module")
+        self.assertEqual(plan["total_frames"], 2700)
+
+    def test_subset_selection(self) -> None:
+        plan = ci_job.plan_course(self.module, "s3,s1")
+        self.assertEqual(plan["scenes"], ["s3", "s1"])
+        self.assertEqual([item["scene"] for item in plan["matrix"]["include"]], ["s3", "s1"])
+
+    def test_invalid_scene_raises(self) -> None:
+        with self.assertRaises(ci_job.CiJobError):
+            ci_job.plan_course(self.module, "s1,nope")
+
+    def test_reuse_job_resolution_map(self) -> None:
+        plan = ci_job.plan_course(self.module, "", reuse_job="course-old", job_id="course-new")
+        self.assertEqual(plan["reuse_map"], {"s1": "course-old", "s2": "course-old",
+                                             "s3": "course-old"})
+        plan = ci_job.plan_course(self.module, "", job_id="course-new")
+        self.assertEqual(plan["reuse_job"], "course-new")
+
+    def test_parse_scene_list(self) -> None:
+        self.assertIsNone(ci_job.parse_scene_list(""))
+        self.assertIsNone(ci_job.parse_scene_list(None))
+        self.assertEqual(ci_job.parse_scene_list(" a , b ,, "), ["a", "b"])
+
+    def test_write_outputs_serializes_json_values(self) -> None:
+        target = self.tmp / "github-output.txt"
+        ci_job.write_outputs(
+            {"scenes": ["a", "b"], "matrix": {"include": [{"scene": "a"}]}, "count": 1},
+            target,
+        )
+        lines = target.read_text(encoding="utf-8").splitlines()
+        self.assertIn('scenes=["a","b"]', lines)
+        self.assertIn('matrix={"include":[{"scene":"a"}]}', lines)
+        self.assertIn("count=1", lines)
+
+    def test_resolve_module_root_accepts_bundle_root(self) -> None:
+        bundle_root = self.tmp / "render-work"
+        bundle_root.mkdir()
+        (bundle_root / "module").symlink_to(self.module, target_is_directory=True)
+        self.assertEqual(ci_job.resolve_module_root(bundle_root), self.module)
+
+
+# --------------------------------------------------------------------------- #
+# qa_media
+# --------------------------------------------------------------------------- #
+GOOD_COURSE = {
+    "width": 1920, "height": 1080, "fps": 30.0, "codec_name": "h264",
+    "pix_fmt": "yuv420p", "nb_frames": 900, "duration_s": 30.0,
+    "video_streams": 1, "audio_streams": 1, "audio_codec": "aac",
+    "sample_rate": 48000, "channels": 2, "size_bytes": 1234,
+}
+
+
+class QaMediaTests(unittest.TestCase):
+    def test_course_profile_passes(self) -> None:
+        report = qa_media.evaluate(GOOD_COURSE, [], -1.2, "course")
+        self.assertEqual(report["verdict"], "PASS", report["checks"])
+        self.assertEqual(report["failed_checks"], [])
+
+    def test_reel_resolution_is_required_for_reel_profile(self) -> None:
+        report = qa_media.evaluate(GOOD_COURSE, [], -1.2, "reel")
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertIn("resolution", report["failed_checks"])
+
+        reel_metrics = dict(GOOD_COURSE, width=1080, height=1920)
+        report = qa_media.evaluate(reel_metrics, [], -1.2, "reel")
+        self.assertEqual(report["verdict"], "PASS", report["checks"])
+
+    def test_frame_rate_tolerance(self) -> None:
+        self.assertEqual(
+            qa_media.evaluate(dict(GOOD_COURSE, fps=30.09), [], -1.2, "course")["verdict"],
+            "PASS",
+        )
+        self.assertEqual(
+            qa_media.evaluate(dict(GOOD_COURSE, fps=29.5), [], -1.2, "course")["verdict"],
+            "FAIL",
+        )
+
+    def test_peak_window(self) -> None:
+        self.assertEqual(qa_media.evaluate(GOOD_COURSE, [], -0.05, "course")["verdict"], "FAIL")
+        self.assertEqual(qa_media.evaluate(GOOD_COURSE, [], -40.0, "course")["verdict"], "FAIL")
+        self.assertEqual(qa_media.evaluate(GOOD_COURSE, [], -0.1, "course")["verdict"], "PASS")
+        self.assertEqual(qa_media.evaluate(GOOD_COURSE, [], None, "course")["verdict"], "FAIL")
+
+    def test_decode_audio_and_codec_failures(self) -> None:
+        self.assertIn("decode", qa_media.evaluate(GOOD_COURSE, ["boom"], -1.2,
+                                                 "course")["failed_checks"])
+        self.assertIn("audio_stream", qa_media.evaluate(
+            dict(GOOD_COURSE, audio_streams=0), [], -1.2, "course")["failed_checks"])
+        self.assertIn("audio_format", qa_media.evaluate(
+            dict(GOOD_COURSE, sample_rate=44100), [], -1.2, "course")["failed_checks"])
+        self.assertIn("pixel_format", qa_media.evaluate(
+            dict(GOOD_COURSE, pix_fmt="yuv444p"), [], -1.2, "course")["failed_checks"])
+        self.assertIn("video_codec", qa_media.evaluate(
+            dict(GOOD_COURSE, codec_name="hevc"), [], -1.2, "course")["failed_checks"])
+
+    def test_unknown_profile_raises(self) -> None:
+        with self.assertRaises(qa_media.QaError):
+            qa_media.evaluate(GOOD_COURSE, [], -1.2, "unknown")
+
+    def test_probe_media_parses_mocked_ffprobe(self) -> None:
+        payload = {
+            "streams": [
+                {"codec_type": "video", "width": 1920, "height": 1080,
+                 "avg_frame_rate": "30/1", "r_frame_rate": "30/1",
+                 "codec_name": "h264", "pix_fmt": "yuv420p", "nb_frames": "900",
+                 "duration": "30.000000"},
+                {"codec_type": "audio", "codec_name": "aac",
+                 "sample_rate": "48000", "channels": 2},
+            ],
+            "format": {"duration": "30.000000", "size": "12345"},
+        }
+
+        class FakeProc:
+            returncode = 0
+            stdout = json.dumps(payload)
+            stderr = ""
+
+        with mock.patch("qa_media.subprocess.run", return_value=FakeProc()):
+            metrics = qa_media.probe_media(Path("master.mp4"))
+        self.assertEqual(metrics["width"], 1920)
+        self.assertEqual(metrics["height"], 1080)
+        self.assertEqual(metrics["fps"], 30.0)
+        self.assertEqual(metrics["nb_frames"], 900)
+        self.assertEqual(metrics["sample_rate"], 48000)
+        self.assertEqual(metrics["channels"], 2)
+        self.assertEqual(metrics["size_bytes"], 12345)
+
+    def test_decode_and_level_parsing_use_ffmpeg_output(self) -> None:
+        class DecodeProc:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        with mock.patch("qa_media.subprocess.run", return_value=DecodeProc()):
+            self.assertEqual(qa_media.decode_check(Path("master.mp4")), [])
+
+        class LoudProc:
+            returncode = 0
+            stdout = ""
+            stderr = "[Parsed_volumedetect_0] max_volume: -1.4 dB\nmean_volume: -18.2 dB"
+
+        with mock.patch("qa_media.subprocess.run", return_value=LoudProc()):
+            self.assertEqual(qa_media.measure_levels(Path("master.mp4")), (-1.4, -18.2))
+
+    def test_decode_check_reports_ffmpeg_errors(self) -> None:
+        class BadProc:
+            returncode = 1
+            stdout = ""
+            stderr = "master.mp4: Invalid data found when processing input"
+
+        with mock.patch("qa_media.subprocess.run", return_value=BadProc()):
+            errors = qa_media.decode_check(Path("master.mp4"))
+        self.assertEqual(len(errors), 2)
+        self.assertIn("Invalid data", errors[0])
+        self.assertIn("ffmpeg exit 1", errors[1])
+
+    def test_report_file_contains_only_technical_text(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "report.json"
+            report = qa_media.evaluate(GOOD_COURSE, [], -1.2, "course")
+            report["file"] = "master.mp4"
+            report["technical"] = dict(GOOD_COURSE, peak_db=-1.2, mean_db=-18.0,
+                                       decode_errors=0)
+            qa_media.write_report(report, target)
+            text = target.read_text(encoding="utf-8")
+            payload = json.loads(text)
+            self.assertEqual(payload["verdict"], "PASS")
+            for forbidden in ("caption", "guion", "scene-0", "R2_", "token"):
+                self.assertNotIn(forbidden, text)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"),
+                         "ffmpeg is not installed")
+    def test_synthetic_clip_passes_course_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            video = Path(tmp) / "master.mp4"
+            subprocess.run(
+                [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=30:duration=0.7",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.7",
+                    "-filter:a", "volume=0.4",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+                    "-shortest", str(video),
+                ],
+                check=True,
+                capture_output=True,
+            )
+            report = qa_media.build_report(video, "course")
+            self.assertEqual(report["verdict"], "PASS", report["checks"])
+            self.assertEqual(report["technical"]["width"], 1920)
+            self.assertEqual(report["technical"]["sample_rate"], 48000)
+
+            report_path = Path(tmp) / "qa-report.json"
+            with redirect_stdout(io.StringIO()):
+                code = qa_media.main([
+                    "--profile", "course", "--video", str(video),
+                    "--report", str(report_path), "--ci-quiet",
+                ])
+            self.assertEqual(code, 0)
+            self.assertTrue(report_path.is_file())
+
+
+# --------------------------------------------------------------------------- #
+# telegram_notify
+# --------------------------------------------------------------------------- #
+class TelegramTests(TempDirTestCase):
+    def env_file(self) -> Path:
+        return self.tmp / "missing.env"
+
+    def run_main(self, argv: list[str]) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = telegram_notify.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_route_threshold(self) -> None:
+        self.assertEqual(telegram_notify.plan_route(48 * 1024 * 1024), "direct_video")
+        self.assertEqual(telegram_notify.plan_route(48 * 1024 * 1024 + 1),
+                         "r2_presigned_link")
+
+    def test_dry_run_small_uses_direct_video(self) -> None:
+        video = self.tmp / "small.mp4"
+        video.write_bytes(b"0" * (1024 * 1024))
+        with mock.patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "",
+                                          "TELEGRAM_ADMIN_ID": ""}, clear=False):
+            code, out, _ = self.run_main([
+                "--video", str(video), "--dry-run", "--json",
+                "--env-file", str(self.env_file()),
+            ])
+        payload = json.loads(out)
+        self.assertEqual(code, 0)
+        self.assertEqual(payload["route"], "direct_video")
+        self.assertFalse(payload["credentials_ready"])
+        self.assertFalse(payload["delivered"])
+
+    def test_dry_run_large_uses_presigned_link(self) -> None:
+        video = self.tmp / "large.mp4"
+        with video.open("wb") as handle:
+            handle.truncate(49 * 1024 * 1024)
+        with mock.patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "",
+                                          "TELEGRAM_ADMIN_ID": ""}, clear=False):
+            code, out, _ = self.run_main([
+                "--video", str(video), "--dry-run", "--json",
+                "--env-file", str(self.env_file()),
+            ])
+        payload = json.loads(out)
+        self.assertEqual(code, 0)
+        self.assertEqual(payload["route"], "r2_presigned_link")
+        self.assertNotIn("X-Amz-Signature", out)
+
+    def test_missing_credentials_skip_with_zero_exit(self) -> None:
+        video = self.tmp / "reel.mp4"
+        video.write_bytes(b"0" * 1024)
+        with mock.patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "",
+                                          "TELEGRAM_ADMIN_ID": ""}, clear=False):
+            code, out, _ = self.run_main([
+                "--video", str(video), "--env-file", str(self.env_file()),
+            ])
+        self.assertEqual(code, 0)
+        self.assertIn("SKIP", out)
+
+        with mock.patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "",
+                                          "TELEGRAM_ADMIN_ID": ""}, clear=False):
+            code, _, _ = self.run_main([
+                "--video", str(video), "--env-file", str(self.env_file()),
+                "--require-credentials",
+            ])
+        self.assertEqual(code, 1)
+
+    def test_redaction_hides_bot_token_and_presigned_url(self) -> None:
+        token = "123456789:AAExampleTokenValueThatMustNotLeak"
+        telegram_notify.register_secret(token)
+        url = telegram_notify.presign_master(
+            {
+                "R2_ENDPOINT": ENDPOINT,
+                "R2_BUCKET": BUCKET,
+                "R2_ACCESS_KEY_ID": ACCESS_KEY,
+                "R2_SECRET_ACCESS_KEY": SECRET_KEY,
+            },
+            "render-jobs/job-1/output/master.mp4", 3600,
+        )
+        message = f"bot{token} sent {url}"
+        cleaned = telegram_notify.redact(message)
+        self.assertNotIn(token, cleaned)
+        self.assertNotIn("X-Amz-Signature", cleaned)
+        self.assertNotIn(SECRET_KEY, cleaned)
+        self.assertIn("bot<redacted>", cleaned)
+        self.assertIn("?<redacted>", cleaned)
+
+    def test_caption_has_metadata_and_escapes_html(self) -> None:
+        caption = telegram_notify.build_caption(
+            "job-1", "hyperframes", 400.6, 1920, 1080, 200 * 1024 * 1024, "PASS"
+        )
+        self.assertIn("job-1", caption)
+        self.assertIn("hyperframes", caption)
+        self.assertIn("1920x1080", caption)
+        self.assertIn("6:41", caption)
+        self.assertIn("PASS", caption)
+        self.assertIn("&lt;script&gt;", telegram_notify.build_caption(
+            "<script>", "raea", 1, 1080, 1920, 1, "PASS"
+        ))
+
+    def test_link_message_embeds_link_but_summary_does_not(self) -> None:
+        url = telegram_notify.presign_master(
+            {
+                "R2_ENDPOINT": ENDPOINT,
+                "R2_BUCKET": BUCKET,
+                "R2_ACCESS_KEY_ID": ACCESS_KEY,
+                "R2_SECRET_ACCESS_KEY": SECRET_KEY,
+            },
+            "render-jobs/job-2/output/master.mp4", 3600,
+        )
+        message = telegram_notify.build_link_message(
+            "job-2", "hyperframes", 400.0, 1920, 1080, 300 * 1024 * 1024,
+            "PASS", url, 21600,
+        )
+        self.assertIn("X-Amz-Signature", message)
+        self.assertIn("6 h link", message)
+        self.assertIn("QA: <b>PASS</b>", message)
+
+    def test_qa_verdict_reader(self) -> None:
+        report = self.tmp / "qa-report.json"
+        report.write_text('{"verdict": "fail"}', encoding="utf-8")
+        self.assertEqual(telegram_notify.read_qa_verdict(report), "FAIL")
+        self.assertEqual(telegram_notify.read_qa_verdict(self.tmp / "absent.json"),
+                         "unknown")
+
+
+# --------------------------------------------------------------------------- #
+# generalised render helpers
+# --------------------------------------------------------------------------- #
+class GeneralisationTests(TempDirTestCase):
+    def test_no_hardcoded_home_paths(self) -> None:
+        import re
+        home_re = re.compile(r"/home/[A-Za-z0-9._-]+/")
+        for path in sorted(PIPELINE.glob("*.py")):
+            text = path.read_text(encoding="utf-8")
+            self.assertIsNone(home_re.search(text), f"{path.name} has a hardcoded home path")
+
+    def test_render_scene_discovers_module_layout(self) -> None:
+        module = make_course_module(self.tmp)
+        prod = render_scene.resolve_production_dir(module)
+        self.assertEqual(prod.name, "_produccion")
+        hf = render_scene.resolve_hyperframes_dir(prod)
+        self.assertEqual(hf.name, "proyecto-hyperframes")
+        manifest = render_scene.load_manifest(prod / "scene-frames.json")
+        self.assertEqual(render_scene.select_scenes(manifest, ""), ["scene-01-intro",
+                                                                   "scene-02-body"])
+        self.assertEqual(render_scene.select_scenes(manifest, "scene-02-body"),
+                         ["scene-02-body"])
+        with self.assertRaises(render_scene.RenderError):
+            render_scene.select_scenes(manifest, "nope")
+
+    def test_scene_index_uses_manifest_branding(self) -> None:
+        module = make_course_module(self.tmp)
+        manifest = render_scene.load_manifest(
+            module / "_produccion" / "scene-frames.json"
+        )
+        label, title = render_scene.module_branding(manifest, module)
+        self.assertEqual(title, "Test Module")
+        html = render_scene.build_single_scene_index(
+            manifest["scenes"][0], manifest["scenes"], 60.0, label, title
+        )
+        self.assertIn("Test Module", html)
+        self.assertIn('data-composition-id="scene-01-intro"', html)
+        self.assertIn('data-composition-src="compositions/scene-01-intro.html"', html)
+        self.assertIn("scaleX: 0.00000000", html)
+        self.assertNotIn("Apps y Ecosistemas", html)
+
+    def test_assemble_default_output_is_module_named(self) -> None:
+        args = assemble_master.build_parser().parse_args(["--module-dir", "/tmp/x"])
+        self.assertIsNone(args.out)
+        self.assertFalse(args.require_sfx)
+
+    def test_render_reel_patches_legacy_sfx_dir(self) -> None:
+        text = 'from pathlib import Path\nSFX_DIR = Path("/legacy/earshot-film-kit")\n'
+        patched = render_reel.patch_mix_script(text, Path("/ci/sfx-kit"))
+        self.assertIn('SFX_DIR = Path("/ci/sfx-kit")', patched)
+        self.assertNotIn("/legacy/earshot-film-kit", patched)
+        self.assertEqual(render_reel.patch_mix_script("x = 1\n", Path("/kit")), "x = 1\n")
+
+    def test_render_reel_detects_ci_sfx_kit(self) -> None:
+        reel, kit = make_reel_project(self.tmp)
+        local = reel / "_ci_sfx" / "earshot-film-kit"
+        local.mkdir(parents=True)
+        (local / "impact.wav").write_bytes(b"wav")
+        self.assertEqual(render_reel.detect_sfx_kit(reel), local.resolve())
+        self.assertEqual(render_reel.detect_sfx_kit(reel, explicit=kit), kit.resolve())
+
+    def test_render_reel_normalizes_media_symlink(self) -> None:
+        reel, _ = make_reel_project(self.tmp)
+        self.assertEqual(render_reel.normalize_media_symlink(reel),
+                         "normalized:media->assets")
+        self.assertEqual(os.readlink(reel / "media"), "assets")
+
+    def test_telegram_cli_secrets_never_printed_in_dry_run(self) -> None:
+        video = self.tmp / "clip.mp4"
+        video.write_bytes(b"0" * 2048)
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {
+            "TELEGRAM_BOT_TOKEN": "123456789:AAExampleTokenThatMustNotLeak",
+            "TELEGRAM_ADMIN_ID": "42",
+        }, clear=False), redirect_stdout(out):
+            code = telegram_notify.main([
+                "--video", str(video), "--dry-run", "--json",
+                "--env-file", str(self.tmp / "missing.env"),
+            ])
+        self.assertEqual(code, 0)
+        self.assertTrue(json.loads(out.getvalue())["credentials_ready"])
+        self.assertNotIn("AAExampleTokenThatMustNotLeak", out.getvalue())
+
+
+# --------------------------------------------------------------------------- #
+# workflows
+# --------------------------------------------------------------------------- #
+class WorkflowTests(unittest.TestCase):
+    def load_yaml(self, path: Path) -> dict | None:
+        try:
+            import yaml  # type: ignore
+        except ImportError:  # pragma: no cover - PyYAML is optional
+            return None
+        return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+    def trigger(self, data: dict) -> dict:
+        return data.get("on") or data.get(True) or {}
+
+    def test_workflow_files_exist(self) -> None:
+        self.assertTrue((WORKFLOWS / "render-course.yml").is_file())
+        self.assertTrue((WORKFLOWS / "render-reel.yml").is_file())
+
+    def test_workflows_are_valid_yaml_with_expected_jobs(self) -> None:
+        for name, jobs in (("render-course.yml", {"plan", "render-scene", "assemble"}),
+                           ("render-reel.yml", {"render"})):
+            path = WORKFLOWS / name
+            data = self.load_yaml(path)
+            if data is None:  # pragma: no cover
+                self.skipTest("PyYAML is not installed")
+            self.assertEqual(data["name"][:6], "Render")
+            self.assertEqual(self.trigger(data)["workflow_dispatch"]["inputs"]["job_id"]
+                             ["required"], True)
+            self.assertEqual(set(data["jobs"]), jobs)
+            self.assertEqual(data["permissions"], {"contents": "read"})
+
+    def test_workflows_never_upload_artifacts(self) -> None:
+        for path in WORKFLOWS.glob("*.yml"):
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn("upload-artifact", text)
+            self.assertNotIn("actions/download-artifact", text)
+
+    def test_workflows_always_clean_the_workspace(self) -> None:
+        for path in WORKFLOWS.glob("*.yml"):
+            text = path.read_text(encoding="utf-8")
+            self.assertIn("if: always()", text)
+            self.assertIn("rm -rf /tmp/render-work", text)
+
+    def test_course_matrix_uses_plan_outputs(self) -> None:
+        text = (WORKFLOWS / "render-course.yml").read_text(encoding="utf-8")
+        self.assertIn("fromJson(needs.plan.outputs.scenes)", text)
+        self.assertIn("fail-fast: false", text)
+        self.assertIn("--ci-quiet", text)
+        self.assertIn("--extract-keyframes", text)
+        self.assertIn("--reuse-job", text)
+        self.assertIn("secrets.R2_SECRET_ACCESS_KEY", text)
+        self.assertNotIn("R2_SECRET_ACCESS_KEY=", text)
+
+    def test_reel_workflow_sets_vulkan_and_installs_raea(self) -> None:
+        text = (WORKFLOWS / "render-reel.yml").read_text(encoding="utf-8")
+        self.assertIn("VK_ICD_FILENAMES", text)
+        self.assertIn("lvp_icd.x86_64.json", text)
+        self.assertIn("https://raea.io/install", text)
+        self.assertIn("mesa-vulkan-drivers", text)
+        self.assertIn("raea-linux-x64-0.1.9", text)
+        self.assertIn("--keyframes-dir", text)
+        self.assertIn("sendVideo", (ROOT / "pipeline" / "telegram_notify.py")
+                      .read_text(encoding="utf-8"))
+
+    def test_secrets_are_never_written_to_the_console(self) -> None:
+        for path in list(WORKFLOWS.glob("*.yml")) + list(PIPELINE.glob("*.py")):
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn("echo $R2_SECRET", text)
+            self.assertNotIn("print(secrets", text)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

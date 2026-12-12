@@ -1,0 +1,176 @@
+name: Render reel
+
+# Renders one social reel with the RAEA headless renderer on a standard runner.
+# Private payloads travel only through Cloudflare R2 under render-jobs/<job_id>/.
+# No GitHub Artifacts are produced.
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: Opaque render job identifier
+        required: true
+        type: string
+      archive_ext:
+        description: Input bundle extension
+        required: false
+        default: tar.zst
+        type: choice
+        options:
+          - tar.zst
+          - tar.gz
+      quality:
+        description: RAEA render quality
+        required: false
+        default: high
+        type: choice
+        options:
+          - draft
+          - high
+          - master
+      skip_check:
+        description: Skip "raea check edit.tsx --quick"
+        required: false
+        default: false
+        type: boolean
+      send_telegram:
+        description: Send the reel to the admin Telegram chat
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: render-reel-${{ inputs.job_id }}
+  cancel-in-progress: false
+
+env:
+  R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+  R2_BUCKET: ${{ secrets.R2_BUCKET }}
+  R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+  R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  render:
+    name: Render reel
+    runs-on: ubuntu-latest
+    env:
+      VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+    steps:
+      - name: Check out engine
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg zstd mesa-vulkan-drivers vulkan-tools xvfb
+
+      - name: Restore RAEA toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.raea
+          key: raea-linux-x64-0.1.9
+          restore-keys: |
+            raea-linux-x64-
+
+      - name: Install RAEA
+        run: |
+          if [ ! -x "$HOME/.raea/bin/raea" ] && [ ! -x "$HOME/.local/bin/raea" ]; then
+            curl -fsSL https://raea.io/install | sh
+          fi
+          mkdir -p "$HOME/.local/bin"
+          if [ -x "$HOME/.raea/bin/raea" ] && [ ! -x "$HOME/.local/bin/raea" ]; then
+            ln -sf "$HOME/.raea/bin/raea" "$HOME/.local/bin/raea"
+          fi
+          echo "$HOME/.raea/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Verify RAEA
+        run: |
+          raea --version
+
+      - name: Download input bundle
+        run: |
+          mkdir -p /tmp/render-work
+          python3 pipeline/r2_storage.py get \
+            --key "render-jobs/${{ inputs.job_id }}/input.${{ inputs.archive_ext }}" \
+            --dest "/tmp/render-work/input.${{ inputs.archive_ext }}"
+
+      - name: Unpack input bundle
+        run: |
+          python3 pipeline/ci_job.py unpack \
+            --archive "/tmp/render-work/input.${{ inputs.archive_ext }}" \
+            --dest /tmp/render-work
+
+      - name: Render reel
+        env:
+          SKIP_CHECK: ${{ inputs.skip_check }}
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          CHECK_FLAG=""
+          if [ "$SKIP_CHECK" = "true" ]; then
+            CHECK_FLAG="--skip-check"
+          fi
+          python3 pipeline/render_reel.py \
+            --reel-dir /tmp/render-work/reel \
+            --out /tmp/render-work/master.mp4 \
+            --keyframes-dir /tmp/render-work/keyframes \
+            --quality "${{ inputs.quality }}" \
+            $CHECK_FLAG \
+            --ci-quiet
+
+      - name: Quality gate
+        run: |
+          python3 pipeline/qa_media.py \
+            --profile reel \
+            --video /tmp/render-work/master.mp4 \
+            --report /tmp/render-work/qa-report.json \
+            --ci-quiet
+
+      - name: Upload QA report and keyframes (always)
+        if: always()
+        run: |
+          if [ -f /tmp/render-work/qa-report.json ]; then
+            python3 pipeline/r2_storage.py put \
+              --file /tmp/render-work/qa-report.json \
+              --key "render-jobs/${{ inputs.job_id }}/output/qa-report.json" \
+              --content-type application/json
+          fi
+          if [ -d /tmp/render-work/keyframes ]; then
+            python3 pipeline/ci_job.py upload-dir \
+              --dir /tmp/render-work/keyframes \
+              --prefix "render-jobs/${{ inputs.job_id }}/output/keyframes"
+          fi
+
+      - name: Upload master
+        run: |
+          python3 pipeline/r2_storage.py put \
+            --file /tmp/render-work/master.mp4 \
+            --key "render-jobs/${{ inputs.job_id }}/output/master.mp4" \
+            --content-type video/mp4
+
+      - name: Telegram preview
+        if: ${{ inputs.send_telegram }}
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_ADMIN_ID: ${{ secrets.TELEGRAM_ADMIN_ID }}
+        run: |
+          python3 pipeline/telegram_notify.py \
+            --video /tmp/render-work/master.mp4 \
+            --r2-key "render-jobs/${{ inputs.job_id }}/output/master.mp4" \
+            --job-id "${{ inputs.job_id }}" \
+            --engine raea \
+            --qa-report /tmp/render-work/qa-report.json \
+            --ci-quiet
+
+      - name: Wipe workspace
+        if: always()
+        run: rm -rf /tmp/render-work

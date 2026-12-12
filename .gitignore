@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Media artefacts (never committed, never in Git)
+*.mp4
+*.wav
+*.mp3
+*.tar.zst
+*.tar.gz
+
+# Secrets
+*.env
+.env*
+
+# Local scratch and workspaces
+tmp/
+work/
+cursos/
+redes/
+renders/
+out/

@@ -1,0 +1,283 @@
+name: Render course
+
+# Renders one course module on standard GitHub-hosted runners.
+# Private payloads (bundle, segments, master, keyframes, QA report) travel only
+# through Cloudflare R2 under render-jobs/<job_id>/. No GitHub Artifacts.
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: Opaque render job identifier
+        required: true
+        type: string
+      archive_ext:
+        description: Input bundle extension
+        required: false
+        default: tar.zst
+        type: choice
+        options:
+          - tar.zst
+          - tar.gz
+      scenes:
+        description: Comma separated scene IDs (empty = all)
+        required: false
+        default: ""
+        type: string
+      reuse_job:
+        description: Previous job ID whose segments may be reused
+        required: false
+        default: ""
+        type: string
+      quality:
+        description: HyperFrames quality profile
+        required: false
+        default: delivery
+        type: choice
+        options:
+          - draft
+          - looks
+          - delivery
+          - standard
+          - high
+      send_telegram:
+        description: Send the finished master to the admin Telegram chat
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: render-course-${{ inputs.job_id }}
+  cancel-in-progress: false
+
+env:
+  R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+  R2_BUCKET: ${{ secrets.R2_BUCKET }}
+  R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+  R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  plan:
+    name: Plan scenes
+    runs-on: ubuntu-latest
+    outputs:
+      scenes: ${{ steps.plan.outputs.scenes }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      scene_count: ${{ steps.plan.outputs.scene_count }}
+    steps:
+      - name: Check out engine
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Ensure zstd
+        run: |
+          if ! command -v zstd >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq zstd
+          fi
+
+      - name: Download input bundle
+        run: |
+          mkdir -p /tmp/render-work
+          python3 pipeline/r2_storage.py get \
+            --key "render-jobs/${{ inputs.job_id }}/input.${{ inputs.archive_ext }}" \
+            --dest "/tmp/render-work/input.${{ inputs.archive_ext }}"
+
+      - name: Unpack input bundle
+        run: |
+          python3 pipeline/ci_job.py unpack \
+            --archive "/tmp/render-work/input.${{ inputs.archive_ext }}" \
+            --dest /tmp/render-work
+
+      - name: Plan scene matrix
+        id: plan
+        run: |
+          python3 pipeline/ci_job.py plan-course \
+            --root /tmp/render-work/module \
+            --scenes "${{ inputs.scenes }}" \
+            --reuse-job "${{ inputs.reuse_job }}" \
+            --job-id "${{ inputs.job_id }}"
+
+      - name: Wipe workspace
+        if: always()
+        run: rm -rf /tmp/render-work
+
+  render-scene:
+    name: Render ${{ matrix.scene }}
+    needs: plan
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        scene: ${{ fromJson(needs.plan.outputs.scenes) }}
+    steps:
+      - name: Check out engine
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install ffmpeg and zstd
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg zstd
+
+      - name: Cache Node and browser downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.npm
+            ~/.cache/ms-playwright
+            ~/.cache/puppeteer
+          key: hyperframes-0.9.42-${{ runner.os }}-${{ hashFiles('pipeline/render_scene.py') }}
+          restore-keys: |
+            hyperframes-0.9.42-${{ runner.os }}-
+
+      - name: Install hyperframes
+        run: |
+          npm install -g hyperframes@0.9.42
+          npx --yes hyperframes@0.9.42 --help >/dev/null 2>&1 || true
+
+      - name: Download input bundle
+        run: |
+          mkdir -p /tmp/render-work
+          python3 pipeline/r2_storage.py get \
+            --key "render-jobs/${{ inputs.job_id }}/input.${{ inputs.archive_ext }}" \
+            --dest "/tmp/render-work/input.${{ inputs.archive_ext }}"
+
+      - name: Unpack input bundle
+        run: |
+          python3 pipeline/ci_job.py unpack \
+            --archive "/tmp/render-work/input.${{ inputs.archive_ext }}" \
+            --dest /tmp/render-work
+
+      - name: Render scene
+        run: |
+          python3 pipeline/render_scene.py \
+            --module-dir /tmp/render-work/module \
+            --scene "${{ matrix.scene }}" \
+            --quality "${{ inputs.quality }}" \
+            --extract-keyframes "/tmp/render-work/keyframes/${{ matrix.scene }}" \
+            --ci-quiet
+
+      - name: Upload segment
+        run: |
+          python3 pipeline/r2_storage.py put \
+            --file "/tmp/render-work/module/_produccion/renders/${{ matrix.scene }}.video.mp4" \
+            --key "render-jobs/${{ inputs.job_id }}/segments/${{ matrix.scene }}.video.mp4" \
+            --content-type video/mp4
+
+      - name: Upload keyframes
+        run: |
+          python3 pipeline/ci_job.py upload-dir \
+            --dir "/tmp/render-work/keyframes/${{ matrix.scene }}" \
+            --prefix "render-jobs/${{ inputs.job_id }}/output/keyframes/${{ matrix.scene }}"
+
+      - name: Wipe workspace
+        if: always()
+        run: rm -rf /tmp/render-work
+
+  assemble:
+    name: Assemble master
+    needs: [plan, render-scene]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out engine
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install ffmpeg and zstd
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg zstd
+
+      - name: Download input bundle
+        run: |
+          mkdir -p /tmp/render-work
+          python3 pipeline/r2_storage.py get \
+            --key "render-jobs/${{ inputs.job_id }}/input.${{ inputs.archive_ext }}" \
+            --dest "/tmp/render-work/input.${{ inputs.archive_ext }}"
+
+      - name: Unpack input bundle
+        run: |
+          python3 pipeline/ci_job.py unpack \
+            --archive "/tmp/render-work/input.${{ inputs.archive_ext }}" \
+            --dest /tmp/render-work
+
+      - name: Download scene segments
+        run: |
+          python3 pipeline/ci_job.py download-segments \
+            --job-id "${{ inputs.job_id }}" \
+            --reuse-job "${{ inputs.reuse_job }}" \
+            --scenes "${{ inputs.scenes }}" \
+            --root /tmp/render-work/module \
+            --dest /tmp/render-work/module/_produccion/renders
+
+      - name: Assemble master
+        run: |
+          python3 pipeline/assemble_master.py \
+            --module-dir /tmp/render-work/module \
+            --out /tmp/render-work/master.mp4 \
+            --ci-quiet
+
+      - name: Quality gate
+        run: |
+          python3 pipeline/qa_media.py \
+            --profile course \
+            --video /tmp/render-work/master.mp4 \
+            --report /tmp/render-work/qa-report.json \
+            --ci-quiet
+
+      - name: Upload QA report (always)
+        if: always()
+        run: |
+          if [ -f /tmp/render-work/qa-report.json ]; then
+            python3 pipeline/r2_storage.py put \
+              --file /tmp/render-work/qa-report.json \
+              --key "render-jobs/${{ inputs.job_id }}/output/qa-report.json" \
+              --content-type application/json
+          fi
+
+      - name: Upload master
+        run: |
+          python3 pipeline/r2_storage.py put \
+            --file /tmp/render-work/master.mp4 \
+            --key "render-jobs/${{ inputs.job_id }}/output/master.mp4" \
+            --content-type video/mp4
+
+      - name: Telegram preview
+        if: ${{ inputs.send_telegram }}
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_ADMIN_ID: ${{ secrets.TELEGRAM_ADMIN_ID }}
+        run: |
+          python3 pipeline/telegram_notify.py \
+            --video /tmp/render-work/master.mp4 \
+            --r2-key "render-jobs/${{ inputs.job_id }}/output/master.mp4" \
+            --job-id "${{ inputs.job_id }}" \
+            --engine hyperframes \
+            --qa-report /tmp/render-work/qa-report.json \
+            --ci-quiet
+
+      - name: Wipe workspace
+        if: always()
+        run: rm -rf /tmp/render-work
