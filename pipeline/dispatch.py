@@ -781,10 +781,10 @@ def command_voice(args: argparse.Namespace) -> int:
     if not ref_text.is_file():
         raise DispatchError(f"reference transcript not found: {ref_text}")
 
-    entries: list[tuple[Path, str]] = [
-        (dialogue_file, "voice/dialogue.json"),
-        (ref_audio, "voice/ref.wav"),
-        (ref_text, "voice/ref.txt"),
+    entries: list[tuple[str, Path]] = [
+        ("voice/dialogue.json", dialogue_file),
+        ("voice/ref.wav", ref_audio),
+        ("voice/ref.txt", ref_text),
     ]
     job_id = args.job_id or make_job_id("voice")
     bundle = Path(args.pack_only) if args.pack_only else (
