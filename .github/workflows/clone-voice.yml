@@ -1,0 +1,130 @@
+name: Clone voice (Qwen3-TTS)
+
+# Synthesizes a multi-line Spanish voiceover with zero-shot voice cloning on
+# standard GitHub Actions CPU runners ($0/month) using Qwen3-TTS-12Hz-0.6B-Base
+# (Apache 2.0). Private dialogue scripts and reference voice audio travel only
+# through Cloudflare R2 under render-jobs/<job_id>/. No GitHub Artifacts are produced.
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: Opaque voice job identifier
+        required: true
+        type: string
+      archive_ext:
+        description: Input bundle extension
+        required: false
+        default: tar.zst
+        type: choice
+        options:
+          - tar.zst
+          - tar.gz
+      model_id:
+        description: Hugging Face Qwen3-TTS model ID
+        required: false
+        default: Qwen/Qwen3-TTS-12Hz-0.6B-Base
+        type: string
+      language:
+        description: Target synthesis language
+        required: false
+        default: Spanish
+        type: string
+      send_telegram:
+        description: Send the synthesized voiceover MP3 preview to Telegram
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clone-voice-${{ inputs.job_id }}
+  cancel-in-progress: false
+
+env:
+  R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+  R2_BUCKET: ${{ secrets.R2_BUCKET }}
+  R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+  R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+  PYTHONUNBUFFERED: "1"
+  HF_HOME: /home/runner/.cache/huggingface
+
+jobs:
+  clone-voice:
+    name: Clone voice (Qwen3-TTS CPU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out engine
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg sox libsox-fmt-all zstd
+
+      - name: Cache Hugging Face weights
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/.cache/huggingface
+          key: qwen3-tts-hf-${{ inputs.model_id }}-v1
+          restore-keys: |
+            qwen3-tts-hf-
+
+      - name: Install Qwen3-TTS CPU runtime
+        run: |
+          python3 -m pip install --upgrade pip -q
+          python3 -m pip install -q --index-url https://download.pytorch.org/whl/cpu torch torchaudio
+          python3 -m pip install -q soundfile qwen-tts
+
+      - name: Download input bundle
+        run: |
+          mkdir -p /tmp/render-work
+          python3 pipeline/r2_storage.py get \
+            --key "render-jobs/${{ inputs.job_id }}/input.${{ inputs.archive_ext }}" \
+            --dest "/tmp/render-work/input.${{ inputs.archive_ext }}"
+
+      - name: Unpack input bundle
+        run: |
+          python3 pipeline/ci_job.py unpack \
+            --archive "/tmp/render-work/input.${{ inputs.archive_ext }}" \
+            --dest /tmp/render-work
+
+      - name: Synthesize cloned voiceover
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_ADMIN_ID: ${{ secrets.TELEGRAM_ADMIN_ID }}
+        run: |
+          SEND_FLAG=""
+          if [ "${{ inputs.send_telegram }}" = "true" ]; then
+            SEND_FLAG="--send-telegram"
+          fi
+          python3 pipeline/clone_voice.py \
+            --voice-dir /tmp/render-work/voice \
+            --out-dir /tmp/render-work/out \
+            --model-id "${{ inputs.model_id }}" \
+            --language "${{ inputs.language }}" \
+            --job-id "${{ inputs.job_id }}" \
+            --ci-quiet \
+            $SEND_FLAG
+
+      - name: Upload voice outputs to private R2
+        if: always()
+        run: |
+          if [ -d /tmp/render-work/out ]; then
+            python3 pipeline/ci_job.py upload-dir \
+              --dir /tmp/render-work/out \
+              --prefix "render-jobs/${{ inputs.job_id }}/output"
+          fi
+
+      - name: Wipe workspace
+        if: always()
+        run: rm -rf /tmp/render-work

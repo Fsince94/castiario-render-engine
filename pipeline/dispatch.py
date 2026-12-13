@@ -56,6 +56,7 @@ COURSE_WORKFLOW = "render-course.yml"
 REEL_WORKFLOW = "render-reel.yml"
 CAROUSEL_WORKFLOW = "render-carousel.yml"
 STORY_WORKFLOW = "render-story.yml"
+VOICE_WORKFLOW = "clone-voice.yml"
 GITHUB_ENV_FILE = Path.home() / ".config" / "castiario" / "github.env"
 MIB = 1024 * 1024
 
@@ -768,6 +769,72 @@ def command_story(args: argparse.Namespace) -> int:
     return 0
 
 
+def command_voice(args: argparse.Namespace) -> int:
+    src = Path(args.dialogue_path).expanduser().resolve()
+    dialogue_file = (src / "dialogue.json") if src.is_dir() else src
+    if not dialogue_file.is_file():
+        raise DispatchError("dialogue.json not found")
+    ref_audio = Path(args.ref_audio).expanduser().resolve()
+    ref_text = Path(args.ref_text).expanduser().resolve()
+    if not ref_audio.is_file():
+        raise DispatchError(f"reference audio not found: {ref_audio}")
+    if not ref_text.is_file():
+        raise DispatchError(f"reference transcript not found: {ref_text}")
+
+    entries: list[tuple[Path, str]] = [
+        (dialogue_file, "voice/dialogue.json"),
+        (ref_audio, "voice/ref.wav"),
+        (ref_text, "voice/ref.txt"),
+    ]
+    job_id = args.job_id or make_job_id("voice")
+    bundle = Path(args.pack_only) if args.pack_only else (
+        Path(tempfile.gettempdir()) / f"castiario-{job_id}.tar.zst")
+
+    if args.dry_run:
+        _print_plan("voice", job_id, ["voiceover"], entries,
+                    bundle, VOICE_WORKFLOW, args.repo, args.ref)
+        print(f"model       {args.model_id}")
+        print(f"language    {args.language}")
+        print("dry-run     no upload, no dispatch")
+        return 0
+
+    packed = pack_bundle(entries, bundle)
+    if args.pack_only:
+        print(f"bundle      {packed}  {packed.stat().st_size / MIB:.2f} MiB")
+        print(f"entries     {len(entries)}")
+        return 0
+
+    client = r2_storage.R2Client.from_env(args.env_file)
+    key = f"render-jobs/{job_id}/input.{bundle_ext(packed)}"
+    info = client.put_file(packed, key, content_type="application/octet-stream")
+    token = load_github_token(args.github_env_file)
+    dispatch_workflow(
+        repo=args.repo,
+        workflow=VOICE_WORKFLOW,
+        ref=args.ref,
+        inputs={
+            "job_id": job_id,
+            "archive_ext": bundle_ext(packed),
+            "model_id": args.model_id,
+            "language": args.language,
+            "send_telegram": "false" if args.no_telegram else "true",
+        },
+        token=token,
+    )
+    try:
+        packed.unlink()
+    except OSError:
+        pass
+    _print_plan("voice", job_id, ["voiceover"], entries, packed,
+                VOICE_WORKFLOW, args.repo, args.ref)
+    print(f"model       {args.model_id}")
+    print(f"language    {args.language}")
+    print(f"uploaded    {info['size'] / MIB:.2f} MiB sha256={info['sha256'][:12]}")
+    print(f"pull        python3 pipeline/dispatch.py pull {job_id} --dest renders/{job_id}")
+    print(f"cleanup     python3 pipeline/dispatch.py cleanup {job_id}")
+    return 0
+
+
 # --------------------------------------------------------------------------- #
 # pull / cleanup
 # --------------------------------------------------------------------------- #
@@ -914,6 +981,22 @@ def build_parser() -> argparse.ArgumentParser:
                        help="git ref (overrides the global flag)")
     _common(story)
 
+    voice = sub.add_parser("voice", help="dispatch a zero-shot Qwen3-TTS voice clone job")
+    voice.add_argument("dialogue_path", type=Path, help="reel directory or dialogue.json path")
+    voice.add_argument("--ref-audio", type=Path, required=True, help="clean 3-10s speaker ref WAV")
+    voice.add_argument("--ref-text", type=Path, required=True, help="verbatim transcript of ref WAV")
+    voice.add_argument("--model-id", default="Qwen/Qwen3-TTS-12Hz-0.6B-Base")
+    voice.add_argument("--language", default="Spanish")
+    voice.add_argument("--job-id", default="", help="explicit job ID (default: generated)")
+    voice.add_argument("--pack-only", default="", help="write the bundle and stop")
+    voice.add_argument("--dry-run", action="store_true", help="plan only, no network")
+    voice.add_argument("--no-telegram", action="store_true")
+    voice.add_argument("--repo", default=argparse.SUPPRESS,
+                       help="GitHub repository (overrides the global flag)")
+    voice.add_argument("--ref", default=argparse.SUPPRESS,
+                       help="git ref (overrides the global flag)")
+    _common(voice)
+
     pull = sub.add_parser("pull", help="download finished artefacts from R2")
     pull.add_argument("job_id")
     pull.add_argument("--dest", type=Path, required=True)
@@ -940,6 +1023,8 @@ def main(argv: list[str] | None = None) -> int:
         return command_carousel(args)
     if args.command == "story":
         return command_story(args)
+    if args.command == "voice":
+        return command_voice(args)
     if args.command == "pull":
         return command_pull(args)
     if args.command == "cleanup":
