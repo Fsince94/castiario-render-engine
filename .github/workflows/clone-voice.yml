@@ -64,7 +64,14 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
+
+      - name: Cache pip packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: qwen3-tts-pip-py312-v1
+          restore-keys: |
+            qwen3-tts-pip-py312-
 
       - name: Install system packages
         run: |
