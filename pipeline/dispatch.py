@@ -43,10 +43,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 try:  # pragma: no cover - exercised through both import styles
-    from . import ci_job, r2_storage
+    from . import ci_job, clone_voice, r2_storage
 except ImportError:  # pragma: no cover - direct script execution
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import ci_job  # type: ignore[no-redef]
+    import clone_voice  # type: ignore[no-redef]
     import r2_storage  # type: ignore[no-redef]
 
 DEFAULT_REPO = os.environ.get("CASTIARIO_RENDER_REPO", "Fsince94/castiario-render-engine")
@@ -781,6 +782,14 @@ def command_voice(args: argparse.Namespace) -> int:
     if not ref_text.is_file():
         raise DispatchError(f"reference transcript not found: {ref_text}")
 
+    try:
+        tts_engine, model_id = clone_voice.resolve_engine_and_model(
+            getattr(args, "engine", clone_voice.DEFAULT_ENGINE),
+            getattr(args, "model_id", ""),
+        )
+    except clone_voice.VoiceCloneError as exc:
+        raise DispatchError(str(exc)) from None
+
     entries: list[tuple[str, Path]] = [
         ("voice/dialogue.json", dialogue_file),
         ("voice/ref.wav", ref_audio),
@@ -793,8 +802,11 @@ def command_voice(args: argparse.Namespace) -> int:
     if args.dry_run:
         _print_plan("voice", job_id, ["voiceover"], entries,
                     bundle, VOICE_WORKFLOW, args.repo, args.ref)
-        print(f"model       {args.model_id}")
+        print(f"engine      {tts_engine}")
+        print(f"model       {model_id}")
         print(f"language    {args.language}")
+        if tts_engine == clone_voice.ENGINE_FISH_S2:
+            print("license     Fish Audio Research License (non-commercial)")
         print("dry-run     no upload, no dispatch")
         return 0
 
@@ -815,7 +827,8 @@ def command_voice(args: argparse.Namespace) -> int:
         inputs={
             "job_id": job_id,
             "archive_ext": bundle_ext(packed),
-            "model_id": args.model_id,
+            "tts_engine": tts_engine,
+            "model_id": model_id,
             "language": args.language,
             "send_telegram": "false" if args.no_telegram else "true",
         },
@@ -827,8 +840,11 @@ def command_voice(args: argparse.Namespace) -> int:
         pass
     _print_plan("voice", job_id, ["voiceover"], entries, packed,
                 VOICE_WORKFLOW, args.repo, args.ref)
-    print(f"model       {args.model_id}")
+    print(f"engine      {tts_engine}")
+    print(f"model       {model_id}")
     print(f"language    {args.language}")
+    if tts_engine == clone_voice.ENGINE_FISH_S2:
+        print("license     Fish Audio Research License (non-commercial)")
     print(f"uploaded    {info['size'] / MIB:.2f} MiB sha256={info['sha256'][:12]}")
     print(f"pull        python3 pipeline/dispatch.py pull {job_id} --dest renders/{job_id}")
     print(f"cleanup     python3 pipeline/dispatch.py cleanup {job_id}")
@@ -981,11 +997,24 @@ def build_parser() -> argparse.ArgumentParser:
                        help="git ref (overrides the global flag)")
     _common(story)
 
-    voice = sub.add_parser("voice", help="dispatch a zero-shot Qwen3-TTS voice clone job")
+    voice = sub.add_parser(
+        "voice",
+        help="dispatch a zero-shot voice clone job (Qwen3-TTS 0.6B/1.7B or Fish Audio S2 Pro)",
+    )
     voice.add_argument("dialogue_path", type=Path, help="reel directory or dialogue.json path")
     voice.add_argument("--ref-audio", type=Path, required=True, help="clean 3-10s speaker ref WAV")
     voice.add_argument("--ref-text", type=Path, required=True, help="verbatim transcript of ref WAV")
-    voice.add_argument("--model-id", default="Qwen/Qwen3-TTS-12Hz-0.6B-Base")
+    voice.add_argument(
+        "--engine",
+        choices=clone_voice.VALID_ENGINES,
+        default=clone_voice.DEFAULT_ENGINE,
+        help="TTS engine profile: qwen3-0.6b, qwen3-1.7b, or fish-s2-pro",
+    )
+    voice.add_argument(
+        "--model-id",
+        default="",
+        help="optional model ID override (auto-resolved from --engine when empty)",
+    )
     voice.add_argument("--language", default="Spanish")
     voice.add_argument("--job-id", default="", help="explicit job ID (default: generated)")
     voice.add_argument("--pack-only", default="", help="write the bundle and stop")

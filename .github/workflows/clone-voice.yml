@@ -1,9 +1,14 @@
-name: Clone voice (Qwen3-TTS)
+name: Clone voice (Multi-Engine TTS)
 
 # Synthesizes a multi-line Spanish voiceover with zero-shot voice cloning on
-# standard GitHub Actions CPU runners ($0/month) using Qwen3-TTS-12Hz-0.6B-Base
-# (Apache 2.0). Private dialogue scripts and reference voice audio travel only
-# through Cloudflare R2 under render-jobs/<job_id>/. No GitHub Artifacts are produced.
+# standard GitHub Actions CPU runners ($0/month). Supports three selectable
+# engines via workflow_dispatch:
+#   - qwen3-0.6b  : Qwen/Qwen3-TTS-12Hz-0.6B-Base (Apache 2.0, CPU PyTorch)
+#   - qwen3-1.7b  : Qwen/Qwen3-TTS-12Hz-1.7B-Base (Apache 2.0, CPU PyTorch)
+#   - fish-s2-pro : Fish Audio S2 Pro via native C++ s2.cpp + Q4_K_M GGUF
+#                   (Fish Audio Research License — non-commercial)
+# Private dialogue scripts and reference voice audio travel only through
+# Cloudflare R2 under render-jobs/<job_id>/. No GitHub Artifacts are produced.
 
 on:
   workflow_dispatch:
@@ -20,10 +25,19 @@ on:
         options:
           - tar.zst
           - tar.gz
-      model_id:
-        description: Hugging Face Qwen3-TTS model ID
+      tts_engine:
+        description: TTS engine profile (Qwen3 Apache 2.0 or Fish S2 Pro Research)
         required: false
-        default: Qwen/Qwen3-TTS-12Hz-0.6B-Base
+        default: qwen3-0.6b
+        type: choice
+        options:
+          - qwen3-0.6b
+          - qwen3-1.7b
+          - fish-s2-pro
+      model_id:
+        description: Optional model ID override (auto-resolved from tts_engine when empty)
+        required: false
+        default: ""
         type: string
       language:
         description: Target synthesis language
@@ -50,12 +64,17 @@ env:
   R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
   PYTHONUNBUFFERED: "1"
   HF_HOME: /home/runner/.cache/huggingface
+  S2_CPP_REPO: https://github.com/rodrigomatta/s2.cpp.git
+  S2_CPP_REF: 2c33261938da1a41d713768b1b391b4d368d7d2c
+  S2_GGUF_REPO: rodrigomt/s2-pro-gguf
+  S2_GGUF_FILE: s2-pro-q4_k_m.gguf
+  S2_CACHE_DIR: /home/runner/.cache/s2-cpp
 
 jobs:
   clone-voice:
-    name: Clone voice (Qwen3-TTS CPU)
+    name: Clone voice (${{ inputs.tts_engine || 'qwen3-0.6b' }} CPU)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Check out engine
         uses: actions/checkout@v4
@@ -65,7 +84,50 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Resolve TTS profile
+        id: profile
+        env:
+          INPUT_ENGINE: ${{ inputs.tts_engine }}
+          INPUT_MODEL_ID: ${{ inputs.model_id }}
+        run: |
+          ENGINE="${INPUT_ENGINE:-qwen3-0.6b}"
+          MODEL="${INPUT_MODEL_ID:-}"
+          case "${ENGINE}" in
+            fish-s2-pro)
+              BACKEND="fish-s2-pro"
+              MODEL="${MODEL:-${S2_GGUF_REPO}/${S2_GGUF_FILE}}"
+              ;;
+            qwen3-1.7b)
+              BACKEND="qwen3"
+              MODEL="${MODEL:-Qwen/Qwen3-TTS-12Hz-1.7B-Base}"
+              ;;
+            qwen3-0.6b)
+              BACKEND="qwen3"
+              MODEL="${MODEL:-Qwen/Qwen3-TTS-12Hz-0.6B-Base}"
+              if [[ "${MODEL}" == *"1.7B"* ]]; then
+                ENGINE="qwen3-1.7b"
+              fi
+              ;;
+            *)
+              echo "Unsupported tts_engine: ${ENGINE}" >&2
+              exit 2
+              ;;
+          esac
+          {
+            echo "profile=${ENGINE}"
+            echo "backend=${BACKEND}"
+            echo "model_id=${MODEL}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "PROFILE engine=${ENGINE} backend=${BACKEND} model=${MODEL}"
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg sox libsox-fmt-all zstd
+
+      # --- Qwen3-TTS CPU runtime (0.6B / 1.7B) ---
       - name: Cache pip packages
+        if: steps.profile.outputs.backend == 'qwen3'
         uses: actions/cache@v4
         with:
           path: ~/.cache/pip
@@ -73,24 +135,75 @@ jobs:
           restore-keys: |
             qwen3-tts-pip-py312-
 
-      - name: Install system packages
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg sox libsox-fmt-all zstd
-
       - name: Cache Hugging Face weights
+        if: steps.profile.outputs.backend == 'qwen3'
         uses: actions/cache@v4
         with:
           path: /home/runner/.cache/huggingface
-          key: qwen3-tts-hf-${{ inputs.model_id }}-v1
+          key: qwen3-tts-hf-${{ steps.profile.outputs.model_id }}-v1
           restore-keys: |
             qwen3-tts-hf-
 
       - name: Install Qwen3-TTS CPU runtime
+        if: steps.profile.outputs.backend == 'qwen3'
         run: |
           python3 -m pip install --upgrade pip -q
           python3 -m pip install -q --index-url https://download.pytorch.org/whl/cpu torch torchaudio
           python3 -m pip install -q soundfile qwen-tts
+
+      # --- Fish Audio S2 Pro native C++ runtime (s2.cpp + Q4_K_M GGUF) ---
+      - name: Cache s2.cpp binary
+        id: cache-s2-bin
+        if: steps.profile.outputs.backend == 'fish-s2-pro'
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/.cache/s2-cpp/bin
+          key: s2-cpp-bin-${{ runner.os }}-${{ runner.arch }}-${{ env.S2_CPP_REF }}-avx2-v1
+
+      - name: Build s2.cpp (CPU CMake, 4 threads)
+        if: steps.profile.outputs.backend == 'fish-s2-pro' && steps.cache-s2-bin.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake build-essential patch
+          rm -rf /tmp/s2-src
+          git clone "${S2_CPP_REPO}" /tmp/s2-src
+          cd /tmp/s2-src
+          git checkout "${S2_CPP_REF}"
+          git submodule update --init --recursive
+          cmake -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DGGML_NATIVE=OFF \
+            -DGGML_AVX2=ON \
+            -DGGML_FMA=ON \
+            -DGGML_F16C=ON
+          cmake --build build --target s2 --parallel 4
+          mkdir -p "${S2_CACHE_DIR}/bin"
+          cp build/s2 tokenizer.json "${S2_CACHE_DIR}/bin/"
+          find build -maxdepth 4 -name 'libggml*.so*' -exec cp -P {} "${S2_CACHE_DIR}/bin/" \; || true
+          chmod +x "${S2_CACHE_DIR}/bin/s2"
+          rm -rf /tmp/s2-src
+
+      - name: Cache Fish S2 Pro GGUF weights
+        id: cache-s2-gguf
+        if: steps.profile.outputs.backend == 'fish-s2-pro'
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/.cache/s2-cpp/models
+          key: s2-pro-gguf-${{ env.S2_GGUF_FILE }}-v1
+
+      - name: Download Fish S2 Pro Q4_K_M GGUF
+        if: steps.profile.outputs.backend == 'fish-s2-pro' && steps.cache-s2-gguf.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${S2_CACHE_DIR}/models"
+          DEST="${S2_CACHE_DIR}/models/${S2_GGUF_FILE}"
+          if [ ! -s "${DEST}" ]; then
+            curl -fSL --retry 3 --retry-delay 5 \
+              -o "${DEST}.part" \
+              "https://huggingface.co/${S2_GGUF_REPO}/resolve/main/${S2_GGUF_FILE}"
+            mv "${DEST}.part" "${DEST}"
+          fi
+          ls -lh "${DEST}"
 
       - name: Download input bundle
         run: |
@@ -110,18 +223,27 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_ADMIN_ID: ${{ secrets.TELEGRAM_ADMIN_ID }}
         run: |
-          SEND_FLAG=""
+          EXTRA_FLAGS=()
           if [ "${{ inputs.send_telegram }}" = "true" ]; then
-            SEND_FLAG="--send-telegram"
+            EXTRA_FLAGS+=("--send-telegram")
+          fi
+          if [ "${{ steps.profile.outputs.backend }}" = "fish-s2-pro" ]; then
+            EXTRA_FLAGS+=(
+              "--s2-bin" "${S2_CACHE_DIR}/bin/s2"
+              "--s2-model" "${S2_CACHE_DIR}/models/${S2_GGUF_FILE}"
+              "--s2-tokenizer" "${S2_CACHE_DIR}/bin/tokenizer.json"
+            )
           fi
           python3 pipeline/clone_voice.py \
             --voice-dir /tmp/render-work/voice \
             --out-dir /tmp/render-work/out \
-            --model-id "${{ inputs.model_id }}" \
+            --engine "${{ steps.profile.outputs.profile }}" \
+            --model-id "${{ steps.profile.outputs.model_id }}" \
             --language "${{ inputs.language }}" \
+            --threads 4 \
             --job-id "${{ inputs.job_id }}" \
             --ci-quiet \
-            $SEND_FLAG
+            "${EXTRA_FLAGS[@]}"
 
       - name: Upload voice outputs to private R2
         if: always()

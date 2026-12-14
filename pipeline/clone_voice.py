@@ -1,8 +1,15 @@
 #!/usr/bin/env python3
-"""Headless CPU zero-shot voice cloning pipeline built on Qwen3-TTS + ffmpeg.
+"""Headless CPU zero-shot voice cloning pipeline (Qwen3-TTS & Fish Audio S2 Pro).
 
 Designed to run inside GitHub Actions (standard 4 vCPU / 16 GB RAM runners,
 $0/month) with private payloads transferred strictly through Cloudflare R2.
+
+Supported engines::
+
+    qwen3-0.6b   Qwen/Qwen3-TTS-12Hz-0.6B-Base (Apache 2.0, CPU PyTorch)
+    qwen3-1.7b   Qwen/Qwen3-TTS-12Hz-1.7B-Base (Apache 2.0, CPU PyTorch)
+    fish-s2-pro  Fish Audio S2 Pro via native C++ s2.cpp + Q4_K_M GGUF
+                 (Fish Audio Research License — non-commercial)
 
 Expected input layout::
 
@@ -24,6 +31,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -33,18 +41,53 @@ import urllib.request
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
-DEFAULT_MODEL_ID = "Qwen/Qwen3-TTS-12Hz-0.6B-Base"
+ENGINE_QWEN_06B = "qwen3-0.6b"
+ENGINE_QWEN_17B = "qwen3-1.7b"
+ENGINE_FISH_S2 = "fish-s2-pro"
+VALID_ENGINES = (ENGINE_QWEN_06B, ENGINE_QWEN_17B, ENGINE_FISH_S2)
+
+ENGINE_DEFAULT_MODELS: dict[str, str] = {
+    ENGINE_QWEN_06B: "Qwen/Qwen3-TTS-12Hz-0.6B-Base",
+    ENGINE_QWEN_17B: "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+    ENGINE_FISH_S2: "rodrigomt/s2-pro-gguf/s2-pro-q4_k_m.gguf",
+}
+ENGINE_LABELS: dict[str, str] = {
+    ENGINE_QWEN_06B: "Qwen3-TTS 0.6B",
+    ENGINE_QWEN_17B: "Qwen3-TTS 1.7B",
+    ENGINE_FISH_S2: "Fish Audio S2 Pro (s2.cpp Q4_K_M)",
+}
+
+DEFAULT_ENGINE = ENGINE_QWEN_06B
+DEFAULT_MODEL_ID = ENGINE_DEFAULT_MODELS[ENGINE_QWEN_06B]
 DEFAULT_LANGUAGE = "Spanish"
 TARGET_SR = 48000
 TARGET_CHANNELS = 2
 TARGET_BITRATE = "192k"
 DEFAULT_PAUSE_MS = 260
+S2_VOICE_PROFILE_ID = "castiario-ref"
+S2_SERVER_STARTUP_TIMEOUT_S = 180.0
+S2_LINE_HTTP_TIMEOUT_S = 600.0
 
 
 class VoiceCloneError(RuntimeError):
     """Raised when voice synthesis or audio post-processing fails."""
+
+
+def resolve_engine_and_model(engine: str = DEFAULT_ENGINE, model_id: str = "") -> tuple[str, str]:
+    """Normalize (tts_engine, model_id) with backward compatibility for legacy model-only callers."""
+    clean_engine = (engine or DEFAULT_ENGINE).strip()
+    clean_model = (model_id or "").strip()
+    if clean_engine not in VALID_ENGINES:
+        raise VoiceCloneError(
+            f"unsupported tts engine {clean_engine!r}; expected one of {', '.join(VALID_ENGINES)}"
+        )
+    if not clean_model:
+        clean_model = ENGINE_DEFAULT_MODELS[clean_engine]
+    elif clean_engine == ENGINE_QWEN_06B and "1.7B" in clean_model:
+        clean_engine = ENGINE_QWEN_17B
+    return clean_engine, clean_model
 
 
 def probe_duration_s(media_path: Path) -> float:
@@ -121,44 +164,55 @@ def make_silence_wav(duration_ms: int, dest: Path) -> None:
     ])
 
 
+def _encode_multipart_form(
+    fields: dict[str, str],
+    files: list[tuple[str, str, str, bytes]] | None = None,
+) -> tuple[bytes, str]:
+    """Encode text fields and binary file parts as multipart/form-data."""
+    boundary = f"----CastiarioVoice{uuid.uuid4().hex}"
+    body = bytearray()
+    for name, value in fields.items():
+        body.extend(f"--{boundary}\r\n".encode())
+        body.extend(f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode())
+        body.extend(f"{value}\r\n".encode("utf-8"))
+    for field_name, filename, content_type, data in files or []:
+        body.extend(f"--{boundary}\r\n".encode())
+        body.extend(
+            f'Content-Disposition: form-data; name="{field_name}"; filename="{filename}"\r\n'
+            f"Content-Type: {content_type}\r\n\r\n".encode("utf-8")
+        )
+        body.extend(data)
+        body.extend(b"\r\n")
+    body.extend(f"--{boundary}--\r\n".encode())
+    return bytes(body), f"multipart/form-data; boundary={boundary}"
+
+
 def send_telegram_audio(
     audio_path: Path,
     title: str,
     caption: str,
     bot_token: str,
     chat_id: str,
+    performer: str = "Castiario Voice Clone (Qwen3-TTS)",
 ) -> None:
     """Upload the cloned voiceover MP3 directly to Telegram via sendAudio."""
     if not bot_token or not chat_id:
         print("TELEGRAM SKIP: missing credentials")
         return
-    boundary = f"----CastiarioVoice{uuid.uuid4().hex}"
-    fields = {
-        "chat_id": chat_id,
-        "title": title[:128],
-        "performer": "Castiario Voice Clone (Qwen3-TTS)",
-        "caption": caption[:1024],
-    }
-    body = bytearray()
-    for name, value in fields.items():
-        body.extend(f"--{boundary}\r\n".encode())
-        body.extend(f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode())
-        body.extend(f"{value}\r\n".encode())
-
-    audio_bytes = audio_path.read_bytes()
-    body.extend(f"--{boundary}\r\n".encode())
-    body.extend(
-        f'Content-Disposition: form-data; name="audio"; filename="{audio_path.name}"\r\n'
-        f"Content-Type: audio/mpeg\r\n\r\n".encode()
+    body, content_type = _encode_multipart_form(
+        fields={
+            "chat_id": chat_id,
+            "title": title[:128],
+            "performer": performer[:128],
+            "caption": caption[:1024],
+        },
+        files=[("audio", audio_path.name, "audio/mpeg", audio_path.read_bytes())],
     )
-    body.extend(audio_bytes)
-    body.extend(f"\r\n--{boundary}--\r\n".encode())
-
     req = urllib.request.Request(
         f"https://api.telegram.org/bot{bot_token}/sendAudio",
-        data=bytes(body),
+        data=body,
         headers={
-            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "Content-Type": content_type,
             "User-Agent": "castiario-render-engine/1.0",
         },
         method="POST",
@@ -173,13 +227,296 @@ def send_telegram_audio(
         raise VoiceCloneError(f"Telegram sendAudio failed: {type(exc).__name__}") from None
 
 
+def _build_s2_env(s2_bin: Path) -> dict[str, str]:
+    env = os.environ.copy()
+    lib_dir = str(s2_bin.parent)
+    existing = env.get("LD_LIBRARY_PATH", "")
+    env["LD_LIBRARY_PATH"] = f"{lib_dir}:{existing}" if existing else lib_dir
+    return env
+
+
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _wait_for_tcp_port(
+    host: str,
+    port: int,
+    proc: subprocess.Popen[str],
+    timeout_s: float = S2_SERVER_STARTUP_TIMEOUT_S,
+) -> None:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        rc = proc.poll()
+        if rc is not None:
+            stderr_tail = ""
+            if proc.stderr is not None:
+                stderr_tail = proc.stderr.read().strip()[-400:]
+            raise VoiceCloneError(
+                f"s2.cpp server exited early ({rc}): {stderr_tail or 'no stderr'}"
+            )
+        try:
+            with socket.create_connection((host, port), timeout=0.5):
+                return
+        except OSError:
+            time.sleep(0.25)
+    raise VoiceCloneError(f"s2.cpp server did not listen on {host}:{port} within {timeout_s:.0f}s")
+
+
+def _s2_cli_synthesize(
+    *,
+    s2_bin: Path,
+    s2_model: Path,
+    s2_tokenizer: Path,
+    ref_wav: Path,
+    ref_text: str,
+    voices_dir: Path,
+    threads: int,
+    text: str,
+    raw_wav: Path,
+    ci_quiet: bool,
+    save_voice: bool,
+) -> None:
+    cmd = [
+        str(s2_bin),
+        "--model", str(s2_model),
+        "--tokenizer", str(s2_tokenizer),
+        "--threads", str(threads),
+        "--prompt-audio", str(ref_wav),
+        "--prompt-text", ref_text,
+        "--voice", S2_VOICE_PROFILE_ID,
+        "--voice-dir", str(voices_dir),
+        "--text", text,
+        "--output", str(raw_wav),
+        "--log-level", "warn" if ci_quiet else "info",
+    ]
+    if save_voice:
+        cmd.append("--save-voice")
+    proc = subprocess.run(
+        cmd,
+        env=_build_s2_env(s2_bin),
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()[-400:]
+        raise VoiceCloneError(f"s2.cpp CLI failed ({proc.returncode}): {err}")
+    if not raw_wav.is_file() or raw_wav.stat().st_size < 44:
+        raise VoiceCloneError(f"s2.cpp CLI did not produce a valid WAV at {raw_wav.name}")
+
+
+def _s2_server_generate(
+    *,
+    port: int,
+    text: str,
+    threads: int,
+    voices_dir: Path,
+    use_saved_voice: bool,
+    ref_wav: Path,
+    ref_text: str,
+    raw_wav: Path,
+) -> None:
+    fields: dict[str, str] = {
+        "text": text,
+        "params": json.dumps({"n_threads": threads}),
+    }
+    files: list[tuple[str, str, str, bytes]] = []
+    if use_saved_voice:
+        fields["voice"] = S2_VOICE_PROFILE_ID
+        fields["voice_dir"] = str(voices_dir)
+    else:
+        fields["reference_text"] = ref_text
+        files.append(("reference", ref_wav.name, "audio/wav", ref_wav.read_bytes()))
+
+    body, content_type = _encode_multipart_form(fields=fields, files=files)
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/generate",
+        data=body,
+        headers={
+            "Content-Type": content_type,
+            "User-Agent": "castiario-render-engine/1.0",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=S2_LINE_HTTP_TIMEOUT_S) as resp:
+            wav_bytes = resp.read()
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace").strip()[:300]
+        raise VoiceCloneError(f"s2.cpp /generate HTTP {exc.code}: {detail}") from None
+    except urllib.error.URLError as exc:
+        raise VoiceCloneError(f"s2.cpp /generate failed: {type(exc).__name__}") from None
+
+    if len(wav_bytes) < 44 or wav_bytes[:4] != b"RIFF":
+        raise VoiceCloneError(f"s2.cpp /generate returned invalid WAV payload ({len(wav_bytes)} B)")
+    raw_wav.write_bytes(wav_bytes)
+
+
+def _make_qwen_synthesizer(
+    *,
+    model_id: str,
+    language: str,
+    ref_wav: Path,
+    ref_text: str,
+    threads: int,
+    line_count: int,
+) -> tuple[Callable[[int, str, str, Path], None], Callable[[], None]]:
+    # Lazy import so --help, fish-s2-pro, and unit tests run without torch installed.
+    import soundfile as sf  # type: ignore[import-not-found]
+    import torch  # type: ignore[import-not-found]
+    from qwen_tts import Qwen3TTSModel  # type: ignore[import-not-found]
+
+    torch.set_num_threads(threads)
+    t0 = time.monotonic()
+    print(f"LOAD   engine=qwen3 model={model_id} device=cpu threads={threads} lines={line_count}")
+
+    model = Qwen3TTSModel.from_pretrained(
+        model_id,
+        device_map="cpu",
+        dtype=torch.float32,
+    )
+    prompt_items = model.create_voice_clone_prompt(
+        ref_audio=str(ref_wav),
+        ref_text=ref_text,
+    )
+    load_s = time.monotonic() - t0
+    print(f"READY  model + speaker prompt prepared in {load_s:.1f}s")
+
+    def synth_line(_idx: int, _line_id: str, text: str, raw_wav: Path) -> None:
+        wavs, sr = model.generate_voice_clone(
+            text=text,
+            language=language,
+            voice_clone_prompt=prompt_items,
+        )
+        sf.write(str(raw_wav), wavs[0], sr)
+
+    return synth_line, (lambda: None)
+
+
+def _make_fish_s2_synthesizer(
+    *,
+    s2_bin: Path | None,
+    s2_model: Path | None,
+    s2_tokenizer: Path | None,
+    ref_wav: Path,
+    ref_text: str,
+    tmp: Path,
+    threads: int,
+    line_count: int,
+    ci_quiet: bool,
+) -> tuple[Callable[[int, str, str, Path], None], Callable[[], None]]:
+    if s2_bin is None or not s2_bin.is_file():
+        raise VoiceCloneError("fish-s2-pro requires an existing --s2-bin executable")
+    if s2_model is None or not s2_model.is_file():
+        raise VoiceCloneError("fish-s2-pro requires an existing --s2-model GGUF file")
+    tokenizer_path = s2_tokenizer if s2_tokenizer is not None else (s2_bin.parent / "tokenizer.json")
+    if not tokenizer_path.is_file():
+        raise VoiceCloneError("fish-s2-pro requires an existing --s2-tokenizer tokenizer.json")
+
+    voices_dir = tmp / "voices"
+    voices_dir.mkdir(parents=True, exist_ok=True)
+    saved_voice_file = voices_dir / f"{S2_VOICE_PROFILE_ID}.s2voice"
+
+    print(
+        f"LOAD   engine=fish-s2-pro model={s2_model.name} device=cpu "
+        f"threads={threads} lines={line_count}"
+    )
+
+    state: dict[str, Any] = {"proc": None, "port": None}
+
+    def ensure_server() -> int:
+        if state["proc"] is not None:
+            return int(state["port"])
+        port = _find_free_port()
+        t_srv = time.monotonic()
+        cmd = [
+            str(s2_bin),
+            "--model", str(s2_model),
+            "--tokenizer", str(tokenizer_path),
+            "--threads", str(threads),
+            "--voice-dir", str(voices_dir),
+            "--log-level", "warn" if ci_quiet else "info",
+            "--server",
+            "--host", "127.0.0.1",
+            "--port", str(port),
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            env=_build_s2_env(s2_bin),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        state["proc"] = proc
+        state["port"] = port
+        _wait_for_tcp_port("127.0.0.1", port, proc)
+        print(f"READY  s2.cpp warm server listening on 127.0.0.1:{port} in {time.monotonic() - t_srv:.1f}s")
+        return port
+
+    def synth_line(idx: int, _line_id: str, text: str, raw_wav: Path) -> None:
+        # Line 0 runs CLI with --save-voice so reference audio is encoded once
+        # and the CLI process exits before the warm server starts (keeps peak RAM <= ~5 GB).
+        if idx == 0:
+            _s2_cli_synthesize(
+                s2_bin=s2_bin,
+                s2_model=s2_model,
+                s2_tokenizer=tokenizer_path,
+                ref_wav=ref_wav,
+                ref_text=ref_text,
+                voices_dir=voices_dir,
+                threads=threads,
+                text=text,
+                raw_wav=raw_wav,
+                ci_quiet=ci_quiet,
+                save_voice=line_count > 1,
+            )
+            return
+        port = ensure_server()
+        _s2_server_generate(
+            port=port,
+            text=text,
+            threads=threads,
+            voices_dir=voices_dir,
+            use_saved_voice=saved_voice_file.is_file(),
+            ref_wav=ref_wav,
+            ref_text=ref_text,
+            raw_wav=raw_wav,
+        )
+
+    def cleanup() -> None:
+        proc: subprocess.Popen[str] | None = state.get("proc")
+        if proc is None:
+            return
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        if proc.stderr is not None:
+            proc.stderr.close()
+
+    return synth_line, cleanup
+
+
 def synthesize_dialogue(
     voice_dir: Path,
     out_dir: Path,
-    model_id: str,
-    language: str,
-    ci_quiet: bool,
+    model_id: str = "",
+    language: str = DEFAULT_LANGUAGE,
+    ci_quiet: bool = False,
+    engine: str = DEFAULT_ENGINE,
+    threads: int = 0,
+    s2_bin: Path | None = None,
+    s2_model: Path | None = None,
+    s2_tokenizer: Path | None = None,
 ) -> dict[str, Any]:
+    resolved_engine, resolved_model = resolve_engine_and_model(engine, model_id)
+    effective_threads = threads if threads > 0 else max(1, os.cpu_count() or 4)
+
     dialogue_path = voice_dir / "dialogue.json"
     ref_wav = voice_dir / "ref.wav"
     ref_txt_path = voice_dir / "ref.txt"
@@ -199,28 +536,6 @@ def synthesize_dialogue(
     if not ref_text:
         raise VoiceCloneError("ref.txt is empty")
 
-    # Lazy import so --help and unit tests run without torch installed.
-    import soundfile as sf  # type: ignore[import-not-found]
-    import torch  # type: ignore[import-not-found]
-    from qwen_tts import Qwen3TTSModel  # type: ignore[import-not-found]
-
-    threads = max(1, os.cpu_count() or 4)
-    torch.set_num_threads(threads)
-    t0 = time.monotonic()
-    print(f"LOAD   model={model_id} device=cpu threads={threads} lines={len(lines_in)}")
-
-    model = Qwen3TTSModel.from_pretrained(
-        model_id,
-        device_map="cpu",
-        dtype=torch.float32,
-    )
-    prompt_items = model.create_voice_clone_prompt(
-        ref_audio=str(ref_wav),
-        ref_text=ref_text,
-    )
-    load_s = time.monotonic() - t0
-    print(f"READY  model + speaker prompt prepared in {load_s:.1f}s")
-
     out_dir.mkdir(parents=True, exist_ok=True)
     lines_out_dir = out_dir / "lines"
     lines_out_dir.mkdir(parents=True, exist_ok=True)
@@ -228,54 +543,78 @@ def synthesize_dialogue(
     timeline_lines: list[dict[str, Any]] = []
     concat_parts: list[Path] = []
     cursor_s = 0.0
+    t0 = time.monotonic()
 
-    with tempfile.TemporaryDirectory(prefix="qwen-voice-") as tmp_str:
+    with tempfile.TemporaryDirectory(prefix="castiario-voice-") as tmp_str:
         tmp = Path(tmp_str)
-        for idx, entry in enumerate(lines_in):
-            line_id = str(entry.get("id") or f"L{idx + 1:02d}")
-            scene = str(entry.get("scene") or f"scene-{idx + 1:02d}")
-            text = str(entry.get("text") or "").strip()
-            pause_ms = int(entry.get("pause_ms", DEFAULT_PAUSE_MS))
-            if not text:
-                raise VoiceCloneError(f"line {line_id} has empty text")
-
-            t_line = time.monotonic()
-            wavs, sr = model.generate_voice_clone(
-                text=text,
-                language=language,
-                voice_clone_prompt=prompt_items,
+        if resolved_engine == ENGINE_FISH_S2:
+            synth_line, cleanup = _make_fish_s2_synthesizer(
+                s2_bin=s2_bin,
+                s2_model=s2_model,
+                s2_tokenizer=s2_tokenizer,
+                ref_wav=ref_wav,
+                ref_text=ref_text,
+                tmp=tmp,
+                threads=effective_threads,
+                line_count=len(lines_in),
+                ci_quiet=ci_quiet,
             )
-            raw_wav = tmp / f"{line_id}_raw.wav"
-            clean_wav = tmp / f"{line_id}_clean.wav"
-            mp3_out = lines_out_dir / f"{line_id}.mp3"
-            sf.write(str(raw_wav), wavs[0], sr)
+            qa_engine = "fish-s2-pro-cpp"
+        else:
+            synth_line, cleanup = _make_qwen_synthesizer(
+                model_id=resolved_model,
+                language=language,
+                ref_wav=ref_wav,
+                ref_text=ref_text,
+                threads=effective_threads,
+                line_count=len(lines_in),
+            )
+            qa_engine = "qwen3-tts-cpu"
 
-            dur_s = normalize_line_to_pcm_wav(raw_wav, clean_wav, mp3_out)
-            gen_s = time.monotonic() - t_line
-            if ci_quiet:
-                print(f"LINE   {line_id} ({idx + 1}/{len(lines_in)}) audio={dur_s:.2f}s synth={gen_s:.1f}s")
-            else:
-                print(f"LINE   {line_id} audio={dur_s:.2f}s synth={gen_s:.1f}s text={text[:48]}...")
+        try:
+            for idx, entry in enumerate(lines_in):
+                line_id = str(entry.get("id") or f"L{idx + 1:02d}")
+                scene = str(entry.get("scene") or f"scene-{idx + 1:02d}")
+                text = str(entry.get("text") or "").strip()
+                pause_ms = int(entry.get("pause_ms", DEFAULT_PAUSE_MS))
+                if not text:
+                    raise VoiceCloneError(f"line {line_id} has empty text")
 
-            start_s = round(cursor_s, 6)
-            end_s = round(cursor_s + dur_s, 6)
-            timeline_lines.append({
-                "id": line_id,
-                "scene": scene,
-                "start_s": start_s,
-                "end_s": end_s,
-                "duration_s": round(dur_s, 6),
-                "pause_ms": pause_ms,
-                "text": text,
-            })
-            concat_parts.append(clean_wav)
-            cursor_s = end_s
+                t_line = time.monotonic()
+                raw_wav = tmp / f"{line_id}_raw.wav"
+                clean_wav = tmp / f"{line_id}_clean.wav"
+                mp3_out = lines_out_dir / f"{line_id}.mp3"
 
-            if idx < len(lines_in) - 1 and pause_ms > 0:
-                sil_wav = tmp / f"{line_id}_pause.wav"
-                make_silence_wav(pause_ms, sil_wav)
-                concat_parts.append(sil_wav)
-                cursor_s = round(cursor_s + (pause_ms / 1000.0), 6)
+                synth_line(idx, line_id, text, raw_wav)
+
+                dur_s = normalize_line_to_pcm_wav(raw_wav, clean_wav, mp3_out)
+                gen_s = time.monotonic() - t_line
+                if ci_quiet:
+                    print(f"LINE   {line_id} ({idx + 1}/{len(lines_in)}) audio={dur_s:.2f}s synth={gen_s:.1f}s")
+                else:
+                    print(f"LINE   {line_id} audio={dur_s:.2f}s synth={gen_s:.1f}s text={text[:48]}...")
+
+                start_s = round(cursor_s, 6)
+                end_s = round(cursor_s + dur_s, 6)
+                timeline_lines.append({
+                    "id": line_id,
+                    "scene": scene,
+                    "start_s": start_s,
+                    "end_s": end_s,
+                    "duration_s": round(dur_s, 6),
+                    "pause_ms": pause_ms,
+                    "text": text,
+                })
+                concat_parts.append(clean_wav)
+                cursor_s = end_s
+
+                if idx < len(lines_in) - 1 and pause_ms > 0:
+                    sil_wav = tmp / f"{line_id}_pause.wav"
+                    make_silence_wav(pause_ms, sil_wav)
+                    concat_parts.append(sil_wav)
+                    cursor_s = round(cursor_s + (pause_ms / 1000.0), 6)
+        finally:
+            cleanup()
 
         concat_list = tmp / "concat.txt"
         concat_list.write_text(
@@ -310,7 +649,8 @@ def synthesize_dialogue(
         "module": module_name,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "voice_id": "cloned-reference",
-        "model_id": model_id,
+        "tts_profile": resolved_engine,
+        "model_id": resolved_model,
         "audio": {
             "voiceover": "assets/audio/voiceover.mp3",
             "sample_rate": TARGET_SR,
@@ -333,9 +673,11 @@ def synthesize_dialogue(
 
     qa_report = {
         "verdict": "PASS",
-        "engine": "qwen3-tts-cpu",
-        "model_id": model_id,
+        "engine": qa_engine,
+        "tts_profile": resolved_engine,
+        "model_id": resolved_model,
         "language": language,
+        "threads": effective_threads,
         "lines": len(timeline_lines),
         "total_duration_s": total_duration_s,
         "elapsed_s": elapsed_s,
@@ -346,18 +688,26 @@ def synthesize_dialogue(
         encoding="utf-8",
     )
     print(
-        f"VOICE  PASS  lines={len(timeline_lines)} duration={total_duration_s:.2f}s "
-        f"elapsed={elapsed_s:.1f}s size={voiceover_mp3.stat().st_size / 1024:.0f} KB"
+        f"VOICE  PASS  profile={resolved_engine} lines={len(timeline_lines)} "
+        f"duration={total_duration_s:.2f}s elapsed={elapsed_s:.1f}s "
+        f"size={voiceover_mp3.stat().st_size / 1024:.0f} KB"
     )
     return qa_report
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Clone voice over dialogue.json using Qwen3-TTS on CPU.")
+    p = argparse.ArgumentParser(
+        description="Clone voice over dialogue.json using Qwen3-TTS (0.6B/1.7B) or Fish Audio S2 Pro (s2.cpp) on CPU."
+    )
     p.add_argument("--voice-dir", type=Path, required=True)
     p.add_argument("--out-dir", type=Path, required=True)
-    p.add_argument("--model-id", default=DEFAULT_MODEL_ID)
+    p.add_argument("--engine", choices=VALID_ENGINES, default=DEFAULT_ENGINE)
+    p.add_argument("--model-id", default="")
     p.add_argument("--language", default=DEFAULT_LANGUAGE)
+    p.add_argument("--threads", type=int, default=0)
+    p.add_argument("--s2-bin", type=Path, default=None)
+    p.add_argument("--s2-model", type=Path, default=None)
+    p.add_argument("--s2-tokenizer", type=Path, default=None)
     p.add_argument("--ci-quiet", action="store_true")
     p.add_argument("--send-telegram", action="store_true")
     p.add_argument("--job-id", default="")
@@ -372,12 +722,18 @@ def main(argv: list[str] | None = None) -> int:
         model_id=args.model_id,
         language=args.language,
         ci_quiet=args.ci_quiet,
+        engine=args.engine,
+        threads=args.threads,
+        s2_bin=args.s2_bin.expanduser().resolve() if args.s2_bin else None,
+        s2_model=args.s2_model.expanduser().resolve() if args.s2_model else None,
+        s2_tokenizer=args.s2_tokenizer.expanduser().resolve() if args.s2_tokenizer else None,
     )
     if args.send_telegram:
         bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
         chat_id = os.environ.get("TELEGRAM_ADMIN_ID", "").strip()
+        label = ENGINE_LABELS.get(report["tts_profile"], report["tts_profile"])
         caption = (
-            f"🎙️ Voz clonada lista (Qwen3-TTS · $0)\n"
+            f"🎙️ Voz clonada lista ({label} · $0)\n"
             f"Job: {args.job_id or 'local'}\n"
             f"Líneas: {report['lines']} · Duración: {report['total_duration_s']:.1f}s · "
             f"Tiempo CI: {report['elapsed_s']:.0f}s"
@@ -388,6 +744,7 @@ def main(argv: list[str] | None = None) -> int:
             caption=caption,
             bot_token=bot_token,
             chat_id=chat_id,
+            performer=f"Castiario Voice Clone ({label})",
         )
     return 0
 

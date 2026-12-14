@@ -31,6 +31,7 @@ sys.path.insert(0, str(PIPELINE))
 
 import assemble_master  # noqa: E402
 import ci_job  # noqa: E402
+import clone_voice  # noqa: E402
 import dispatch  # noqa: E402
 import qa_media  # noqa: E402
 import r2_storage  # noqa: E402
@@ -1353,11 +1354,206 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("if: always()", text)
         self.assertIn("rm -rf /tmp/render-work", text)
 
+    def test_voice_workflow_supports_all_three_engines_and_caches(self) -> None:
+        path = WORKFLOWS / "clone-voice.yml"
+        self.assertTrue(path.is_file())
+        text = path.read_text(encoding="utf-8")
+        self.assertIn("permissions:\n  contents: read", text)
+        self.assertIn("qwen3-0.6b", text)
+        self.assertIn("qwen3-1.7b", text)
+        self.assertIn("fish-s2-pro", text)
+        self.assertIn("Qwen/Qwen3-TTS-12Hz-0.6B-Base", text)
+        self.assertIn("Qwen/Qwen3-TTS-12Hz-1.7B-Base", text)
+        self.assertIn("https://github.com/rodrigomatta/s2.cpp.git", text)
+        self.assertIn("cmake --build build --target s2 --parallel 4", text)
+        self.assertIn("s2-pro-q4_k_m.gguf", text)
+        self.assertIn("s2-cpp-bin-", text)
+        self.assertIn("s2-pro-gguf-", text)
+        self.assertIn("steps.profile.outputs.backend == 'qwen3'", text)
+        self.assertIn("steps.profile.outputs.backend == 'fish-s2-pro'", text)
+        self.assertIn("--threads 4", text)
+        self.assertIn("upload-dir", text)
+        self.assertNotIn("actions/upload-artifact", text)
+        self.assertIn("if: always()", text)
+        self.assertIn("rm -rf /tmp/render-work", text)
+        data = self.load_yaml(path)
+        if data is not None:
+            inputs = self.trigger(data)["workflow_dispatch"]["inputs"]
+            self.assertEqual(
+                inputs["tts_engine"]["options"],
+                ["qwen3-0.6b", "qwen3-1.7b", "fish-s2-pro"],
+            )
+            self.assertEqual(inputs["tts_engine"]["default"], "qwen3-0.6b")
+            self.assertEqual(set(data["jobs"]), {"clone-voice"})
+
     def test_secrets_are_never_written_to_the_console(self) -> None:
         for path in list(WORKFLOWS.glob("*.yml")) + list(PIPELINE.glob("*.py")):
             text = path.read_text(encoding="utf-8")
             self.assertNotIn("echo $R2_SECRET", text)
             self.assertNotIn("print(secrets", text)
+
+
+class VoiceCloneTests(TempDirTestCase):
+    def test_resolve_engine_and_model_handles_all_three_profiles_and_legacy(self) -> None:
+        self.assertEqual(
+            clone_voice.resolve_engine_and_model("qwen3-0.6b", ""),
+            ("qwen3-0.6b", "Qwen/Qwen3-TTS-12Hz-0.6B-Base"),
+        )
+        self.assertEqual(
+            clone_voice.resolve_engine_and_model("qwen3-1.7b", ""),
+            ("qwen3-1.7b", "Qwen/Qwen3-TTS-12Hz-1.7B-Base"),
+        )
+        self.assertEqual(
+            clone_voice.resolve_engine_and_model("fish-s2-pro", ""),
+            ("fish-s2-pro", "rodrigomt/s2-pro-gguf/s2-pro-q4_k_m.gguf"),
+        )
+        # Legacy caller passing only --model-id with 1.7B keeps working.
+        self.assertEqual(
+            clone_voice.resolve_engine_and_model("qwen3-0.6b", "Qwen/Qwen3-TTS-12Hz-1.7B-Base"),
+            ("qwen3-1.7b", "Qwen/Qwen3-TTS-12Hz-1.7B-Base"),
+        )
+        with self.assertRaises(clone_voice.VoiceCloneError):
+            clone_voice.resolve_engine_and_model("unknown-engine", "")
+
+    def test_voice_dispatch_dry_run_all_three_engines(self) -> None:
+        voice_dir = self.tmp / "voice-in"
+        voice_dir.mkdir()
+        dialogue = voice_dir / "dialogue.json"
+        dialogue.write_text(
+            json.dumps({"module": "demo", "lines": [{"id": "L01", "text": "Hola."}]}),
+            encoding="utf-8",
+        )
+        ref_wav = voice_dir / "ref.wav"
+        ref_wav.write_bytes(b"RIFF0000WAVEfmt ")
+        ref_txt = voice_dir / "ref.txt"
+        ref_txt.write_text("Muestra de voz.", encoding="utf-8")
+
+        cases = [
+            ("qwen3-0.6b", "Qwen/Qwen3-TTS-12Hz-0.6B-Base", False),
+            ("qwen3-1.7b", "Qwen/Qwen3-TTS-12Hz-1.7B-Base", False),
+            ("fish-s2-pro", "rodrigomt/s2-pro-gguf/s2-pro-q4_k_m.gguf", True),
+        ]
+        for engine, expected_model, expect_research_note in cases:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = dispatch.main([
+                    "voice", str(dialogue),
+                    "--ref-audio", str(ref_wav),
+                    "--ref-text", str(ref_txt),
+                    "--engine", engine,
+                    "--dry-run",
+                ])
+            self.assertEqual(rc, 0)
+            out = buf.getvalue()
+            self.assertIn(f"engine      {engine}", out)
+            self.assertIn(f"model       {expected_model}", out)
+            if expect_research_note:
+                self.assertIn("Fish Audio Research License", out)
+
+    @unittest.skipUnless(HAS_FFMPEG, "ffmpeg/ffprobe required for audio normalization test")
+    def test_fish_s2_backend_synthesizes_multiline_with_cli_save_voice_and_warm_server(self) -> None:
+        voice_dir = self.tmp / "voice"
+        voice_dir.mkdir()
+        (voice_dir / "dialogue.json").write_text(
+            json.dumps({
+                "module": "test-fish",
+                "lines": [
+                    {"id": "L01", "scene": "s01", "text": "Primera linea de prueba.", "pause_ms": 200},
+                    {"id": "L02", "scene": "s02", "text": "Segunda linea usando servidor.", "pause_ms": 0},
+                ],
+            }),
+            encoding="utf-8",
+        )
+        (voice_dir / "ref.wav").write_bytes(b"RIFF0000WAVEfmt ")
+        (voice_dir / "ref.txt").write_text("Voz de referencia limpia.", encoding="utf-8")
+
+        fake_bin_dir = self.tmp / "s2-bin"
+        fake_bin_dir.mkdir()
+        fake_model = self.tmp / "s2-pro-q4_k_m.gguf"
+        fake_model.write_bytes(b"GGUF")
+        fake_tok = fake_bin_dir / "tokenizer.json"
+        fake_tok.write_text("{}", encoding="utf-8")
+        server_hits_log = self.tmp / "server-hits.txt"
+
+        fake_s2 = fake_bin_dir / "s2"
+        fake_s2.write_text(
+            f"""#!{sys.executable}
+import http.server, io, math, pathlib, struct, sys, wave
+
+def make_wav_bytes():
+    buf = io.BytesIO()
+    sr = 24000
+    n = int(sr * 0.55)
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        frames = bytearray()
+        for i in range(n):
+            val = int(12000 * math.sin(2.0 * math.pi * 440.0 * i / sr))
+            frames.extend(struct.pack("<h", val))
+        w.writeframes(bytes(frames))
+    return buf.getvalue()
+
+args = sys.argv[1:]
+if "--server" in args:
+    port = int(args[args.index("--port") + 1])
+    log_path = pathlib.Path({str(server_hits_log)!r})
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length)
+            assert self.path == "/generate", self.path
+            assert b"castiario-ref" in body, "expected saved voice id in server request"
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write("HIT\\n")
+            data = make_wav_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/wav")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        def log_message(self, *a):
+            pass
+    http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
+else:
+    assert "--threads" in args
+    assert args[args.index("--threads") + 1] == "4"
+    out_path = pathlib.Path(args[args.index("--output") + 1])
+    out_path.write_bytes(make_wav_bytes())
+    if "--save-voice" in args:
+        vdir = pathlib.Path(args[args.index("--voice-dir") + 1])
+        vid = args[args.index("--voice") + 1]
+        vdir.mkdir(parents=True, exist_ok=True)
+        (vdir / f"{{vid}}.s2voice").write_bytes(b"S2V1")
+""",
+            encoding="utf-8",
+        )
+        fake_s2.chmod(0o755)
+
+        out_dir = self.tmp / "out"
+        report = clone_voice.synthesize_dialogue(
+            voice_dir=voice_dir,
+            out_dir=out_dir,
+            engine="fish-s2-pro",
+            threads=4,
+            s2_bin=fake_s2,
+            s2_model=fake_model,
+            s2_tokenizer=fake_tok,
+            ci_quiet=True,
+        )
+        self.assertEqual(report["verdict"], "PASS")
+        self.assertEqual(report["engine"], "fish-s2-pro-cpp")
+        self.assertEqual(report["tts_profile"], "fish-s2-pro")
+        self.assertEqual(report["threads"], 4)
+        self.assertEqual(report["lines"], 2)
+        self.assertTrue((out_dir / "voiceover.mp3").is_file())
+        self.assertTrue((out_dir / "lines" / "L01.mp3").is_file())
+        self.assertTrue((out_dir / "lines" / "L02.mp3").is_file())
+        timeline = json.loads((out_dir / "timeline.json").read_text(encoding="utf-8"))
+        self.assertEqual(timeline["tts_profile"], "fish-s2-pro")
+        self.assertEqual(len(timeline["lines"]), 2)
+        self.assertEqual(server_hits_log.read_text(encoding="utf-8").splitlines(), ["HIT"])
 
 
 if __name__ == "__main__":
