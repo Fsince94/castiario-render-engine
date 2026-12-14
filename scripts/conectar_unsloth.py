@@ -31,15 +31,14 @@ def fetch_r2_endpoints(r2_prefix: str, r2_script: str) -> dict[str, str]:
         capture_output=True,
         text=True,
     )
-    keys: list[str] = []
-    for line in proc.stdout.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        # r2_storage.py list prints either "<key>" or "<size>\t<key>" / JSON lines
-        candidate = line.split()[-1]
-        if candidate.endswith(".json") and candidate.startswith(r2_prefix.rstrip("/")):
-            keys.append(candidate)
+    items = json.loads(proc.stdout or "[]")
+    keys: list[str] = [
+        item["key"]
+        for item in items
+        if isinstance(item, dict)
+        and isinstance(item.get("key"), str)
+        and item["key"].endswith(".json")
+    ]
 
     endpoints: dict[str, str] = {}
     with tempfile.TemporaryDirectory() as tmpdir:
