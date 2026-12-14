@@ -1,4 +1,4 @@
-name: Unsloth Multi-Runner Cluster (Hub & Spoke)
+name: Unsloth Multi-Runner Cluster (Hub & Spoke Privado)
 
 on:
   workflow_dispatch:
@@ -16,51 +16,18 @@ on:
 
 permissions:
   contents: read
-  issues: write
+
+env:
+  R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+  R2_BUCKET: ${{ secrets.R2_BUCKET }}
+  R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+  R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+  CLUSTER_API_KEY: ${{ secrets.CLUSTER_API_KEY }}
+  R2_CLUSTER_PREFIX: cluster-sessions/${{ github.run_id }}/nodes
 
 jobs:
-  preparar_coordinacion:
-    name: Preparar Issue de coordinación
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      issue_number: ${{ steps.crear_issue.outputs.issue_number }}
-      duracion_minutos: ${{ steps.validar_inputs.outputs.duracion_minutos }}
-    steps:
-      - name: Validar y acotar duración
-        id: validar_inputs
-        env:
-          RAW_MINUTES: ${{ inputs.duracion_minutos }}
-        run: |
-          MINUTES=$(python3 -c '
-          import os
-          try:
-              val = int(float(os.environ.get("RAW_MINUTES", "45")))
-          except ValueError:
-              val = 45
-          print(max(1, min(330, val)))
-          ')
-          echo "duracion_minutos=${MINUTES}" >> "$GITHUB_OUTPUT"
-          echo "Duración efectiva de la sesión: ${MINUTES} minutos"
-
-      - name: Crear Issue de coordinación
-        id: crear_issue
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          ISSUE_URL=$(gh issue create \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "Unsloth Cluster Session - ${{ github.run_id }}" \
-            --body "Issue automático de coordinación para la sesión Hub & Spoke de Unsloth Studio (Run ID: \`${{ github.run_id }}\`).
-
-          Los nodos trabajadores publicarán sus URLs \`trycloudflare.com\` como comentarios JSON aquí. Este Issue se cerrará automáticamente al terminar la sesión.")
-          ISSUE_NUMBER="${ISSUE_URL##*/}"
-          echo "issue_number=${ISSUE_NUMBER}" >> "$GITHUB_OUTPUT"
-          echo "Issue de coordinación creado: #${ISSUE_NUMBER} (${ISSUE_URL})"
-
   nodos_modelos:
     name: "Nodo ${{ matrix.nombre }}"
-    needs: preparar_coordinacion
     runs-on: ubuntu-latest
     timeout-minutes: 350
     strategy:
@@ -78,12 +45,24 @@ jobs:
             flags: "--spec-type draft-mtp"
     env:
       GH_TOKEN: ${{ github.token }}
-      CLUSTER_API_KEY: "sk-unsloth-cluster"
-      ISSUE_NUMBER: ${{ needs.preparar_coordinacion.outputs.issue_number }}
-      DURACION_MINUTOS: ${{ needs.preparar_coordinacion.outputs.duracion_minutos }}
     steps:
       - name: Checkout del repositorio
         uses: actions/checkout@v4
+
+      - name: Acotar duración de la sesión
+        id: duracion
+        env:
+          RAW_MINUTES: ${{ inputs.duracion_minutos }}
+        run: |
+          MINUTES=$(python3 -c '
+          import os
+          try:
+              val = int(float(os.environ.get("RAW_MINUTES", "45")))
+          except ValueError:
+              val = 45
+          print(max(1, min(330, val)))
+          ')
+          echo "minutos=${MINUTES}" >> "$GITHUB_OUTPUT"
 
       - name: Liberar espacio en disco para modelos GGUF grandes
         run: |
@@ -194,7 +173,7 @@ jobs:
             fi
             HEALTH=$(curl -sf http://127.0.0.1:8080/health || true)
             if echo "$HEALTH" | grep -qi '"ok"'; then
-              echo "llama-server listo (${ELAPSED}s): ${HEALTH}"
+              echo "llama-server listo (${ELAPSED}s)"
               exit 0
             fi
             sleep 5
@@ -225,7 +204,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
-      - name: Abrir túnel Cloudflare y publicar URL en el Issue de coordinación
+      - name: Abrir túnel Cloudflare y registrar endpoint en R2 privado
         env:
           MODEL_NAME: ${{ matrix.nombre }}
         run: |
@@ -246,22 +225,31 @@ jobs:
 
           if [[ -z "$TUNNEL_URL" ]]; then
             echo "ERROR: No se pudo extraer la URL de trycloudflare.com"
-            cat tunnel.log || true
             exit 1
           fi
 
-          PAYLOAD=$(TUNNEL_URL="$TUNNEL_URL" python3 -c '
-          import json, os
-          print(json.dumps({"modelo": os.environ["MODEL_NAME"], "url": os.environ["TUNNEL_URL"] + "/v1"}))
-          ')
+          # Enmascarar la URL en todos los logs públicos de GitHub Actions
+          echo "::add-mask::${TUNNEL_URL}"
 
-          gh issue comment "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --body "$PAYLOAD"
-          echo "Publicado en Issue #${ISSUE_NUMBER}: ${PAYLOAD}"
+          TUNNEL_URL="$TUNNEL_URL" python3 - <<'PY'
+          import json, os
+          with open("/tmp/node_info.json", "w", encoding="utf-8") as fh:
+              json.dump(
+                  {"modelo": os.environ["MODEL_NAME"], "url": os.environ["TUNNEL_URL"] + "/v1"},
+                  fh,
+              )
+          PY
+
+          python3 pipeline/r2_storage.py put \
+            --file /tmp/node_info.json \
+            --key "${R2_CLUSTER_PREFIX}/${MODEL_NAME}.json"
+          rm -f /tmp/node_info.json
+          echo "Endpoint de ${MODEL_NAME} registrado de forma privada en R2."
 
       - name: Mantener nodo activo durante la sesión
         run: |
-          TOTAL_SECONDS=$((DURACION_MINUTOS * 60))
-          echo "Nodo ${{ matrix.nombre }} activo por ${DURACION_MINUTOS} minutos (${TOTAL_SECONDS}s)..."
+          TOTAL_SECONDS=$(( ${{ steps.duracion.outputs.minutos }} * 60 ))
+          echo "Nodo ${{ matrix.nombre }} activo por ${{ steps.duracion.outputs.minutos }} minutos (${TOTAL_SECONDS}s)..."
           sleep "$TOTAL_SECONDS"
 
       - name: Apagado limpio del nodo
@@ -271,31 +259,75 @@ jobs:
           [[ -n "${SERVER_PID:-}" ]] && kill "$SERVER_PID" 2>/dev/null || true
 
   hub_unsloth_studio:
-    name: Hub Unsloth Studio
-    needs: preparar_coordinacion
+    name: Hub Unsloth Studio Privado
     runs-on: ubuntu-latest
     timeout-minutes: 350
     env:
-      GH_TOKEN: ${{ github.token }}
-      GITHUB_TOKEN: ${{ github.token }}
-      CLUSTER_API_KEY: "sk-unsloth-cluster"
-      ISSUE_NUMBER: ${{ needs.preparar_coordinacion.outputs.issue_number }}
-      DURACION_MINUTOS: ${{ needs.preparar_coordinacion.outputs.duracion_minutos }}
+      UNSLOTH_STUDIO_AUTH_TOKEN: ${{ secrets.CLUSTER_API_KEY }}
+      CLUSTER_UI_USER: ${{ secrets.CLUSTER_UI_USER }}
+      CLUSTER_UI_PASS: ${{ secrets.CLUSTER_UI_PASS }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_ADMIN_ID: ${{ secrets.TELEGRAM_ADMIN_ID }}
     steps:
       - name: Checkout del repositorio
         uses: actions/checkout@v4
+
+      - name: Acotar duración de la sesión
+        id: duracion
+        env:
+          RAW_MINUTES: ${{ inputs.duracion_minutos }}
+        run: |
+          MINUTES=$(python3 -c '
+          import os
+          try:
+              val = int(float(os.environ.get("RAW_MINUTES", "45")))
+          except ValueError:
+              val = 45
+          print(max(1, min(330, val)))
+          ')
+          echo "minutos=${MINUTES}" >> "$GITHUB_OUTPUT"
 
       - name: Configurar Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: Instalar Unsloth Studio y LiteLLM proxy
+      - name: Instalar Unsloth Studio, LiteLLM proxy y Nginx Basic Auth
         run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq nginx apache2-utils
           pip install --quiet --upgrade pip uv "litellm[proxy]" pyyaml
           curl -fsSL https://unsloth.ai/install.sh | sh || pip install --quiet unsloth
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           echo "$HOME/.unsloth/bin" >> "$GITHUB_PATH"
+
+      - name: Configurar Nginx Reverse Proxy con Basic Auth en 127.0.0.1:8889
+        run: |
+          sudo htpasswd -bc /etc/nginx/.htpasswd_unsloth "$CLUSTER_UI_USER" "$CLUSTER_UI_PASS"
+          sudo tee /etc/nginx/sites-available/unsloth-auth.conf >/dev/null <<'EOF'
+          server {
+              listen 127.0.0.1:8889;
+              server_name _;
+
+              auth_basic "Unsloth Cluster Privado";
+              auth_basic_user_file /etc/nginx/.htpasswd_unsloth;
+
+              location / {
+                  proxy_pass http://127.0.0.1:8888;
+                  proxy_http_version 1.1;
+                  proxy_set_header Upgrade $http_upgrade;
+                  proxy_set_header Connection "upgrade";
+                  proxy_set_header Host $host;
+                  proxy_set_header X-Real-IP $remote_addr;
+                  proxy_read_timeout 600s;
+                  proxy_send_timeout 600s;
+              }
+          }
+          EOF
+          sudo rm -f /etc/nginx/sites-enabled/default
+          sudo ln -sf /etc/nginx/sites-available/unsloth-auth.conf /etc/nginx/sites-enabled/unsloth-auth.conf
+          sudo nginx -t
+          sudo systemctl restart nginx
 
       - name: Arrancar Unsloth Studio en segundo plano (127.0.0.1:8888)
         run: |
@@ -321,22 +353,27 @@ jobs:
             sleep 2
           done
 
-          echo "AVISO: Unsloth Studio tardó más de 120s en responder en :8888. Últimas líneas de log:"
+          echo "AVISO: Unsloth Studio tardó más de 120s en responder en :8888."
           tail -n 40 unsloth-studio.log || true
 
-      - name: Descubrir nodos trabajadores y conectarlos a Unsloth Studio
+      - name: Descubrir nodos desde R2 privado y conectarlos a Unsloth Studio
         run: |
           python3 scripts/conectar_unsloth.py \
+            --source r2 \
+            --r2-prefix "$R2_CLUSTER_PREFIX" \
             --unsloth-url "http://127.0.0.1:8888" \
             --api-key "$CLUSTER_API_KEY" \
             --litellm-port 8000 \
+            --quiet-urls \
             --output "cluster_endpoints.json"
 
-      - name: Exponer Unsloth Studio por túnel Cloudflare
+      - name: Exponer Hub protegido por Basic Auth y enviar URL por Telegram privado
+        env:
+          DURACION_MINUTOS: ${{ steps.duracion.outputs.minutos }}
         run: |
           curl -fSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64" -o ./cloudflared
           chmod +x ./cloudflared
-          ./cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8888 > hub-tunnel.log 2>&1 &
+          ./cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8889 > hub-tunnel.log 2>&1 &
           HUB_TUNNEL_PID=$!
           echo "HUB_TUNNEL_PID=${HUB_TUNNEL_PID}" >> "$GITHUB_ENV"
 
@@ -351,53 +388,64 @@ jobs:
 
           if [[ -z "$STUDIO_PUBLIC_URL" ]]; then
             echo "ERROR: No se pudo abrir el túnel Cloudflare para Unsloth Studio."
-            cat hub-tunnel.log || true
             exit 1
           fi
 
-          echo "======================================================================"
-          echo "  UNSLOTH STUDIO URL PRINCIPAL: ${STUDIO_PUBLIC_URL}"
-          echo "  API KEY DEL CLÚSTER:          ${CLUSTER_API_KEY}"
-          echo "  DURACIÓN DE LA SESIÓN:        ${DURACION_MINUTOS} minutos"
-          echo "======================================================================"
+          # Enmascarar URL en logs y nunca imprimirla en $GITHUB_STEP_SUMMARY
+          echo "::add-mask::${STUDIO_PUBLIC_URL}"
+
+          STUDIO_PUBLIC_URL="$STUDIO_PUBLIC_URL" python3 - <<'PY'
+          import json, os, urllib.request
+
+          with open("cluster_endpoints.json", "r", encoding="utf-8") as fh:
+              data = json.load(fh)
+
+          lines = [
+              "🔐 *Unsloth Studio Cluster Privado*",
+              "",
+              f"• *URL:* {os.environ['STUDIO_PUBLIC_URL']}",
+              f"• *Duración:* {os.environ['DURACION_MINUTOS']} min",
+              f"• *Registro:* `{data.get('unsloth_registration_mode', 'unknown')}`",
+              "",
+              "*Nodos conectados:*",
+          ]
+          for node in data.get("nodes", []):
+              lines.append(f"• `{node['modelo']}`: {node['status']} (`{node.get('remote_model_id', '-')}`)")
+
+          payload = json.dumps({
+              "chat_id": os.environ["TELEGRAM_ADMIN_ID"],
+              "text": "\n".join(lines),
+              "parse_mode": "Markdown",
+              "disable_web_page_preview": True,
+          }).encode("utf-8")
+
+          req = urllib.request.Request(
+              f"https://api.telegram.org/bot{os.environ['TELEGRAM_BOT_TOKEN']}/sendMessage",
+              data=payload,
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          with urllib.request.urlopen(req, timeout=20) as resp:
+              if resp.status != 200:
+                  raise SystemExit(f"Telegram devolvió status {resp.status}")
+          print("URL privada enviada correctamente al Telegram del administrador.")
+          PY
 
           {
-            echo "# Unsloth Studio Cluster — Sesión Activa"
+            echo "# Unsloth Studio Cluster — Sesión Privada Activa"
             echo ""
-            echo "## URL Principal de Unsloth Studio"
-            echo ""
-            echo "### ${STUDIO_PUBLIC_URL}"
-            echo ""
-            echo "- **Duración programada:** ${DURACION_MINUTOS} minutos"
-            echo "- **Issue de coordinación:** #${ISSUE_NUMBER}"
-            echo "- **API Key del clúster:** \`${CLUSTER_API_KEY}\`"
-            echo ""
-            if [[ -f cluster_endpoints.json ]]; then
-              python3 - <<'PY'
-          import json
-          with open("cluster_endpoints.json", "r", encoding="utf-8") as f:
-              data = json.load(f)
-          print("## Nodos Conectados")
-          print("")
-          print("| Modelo | Endpoint | Estado | Model ID |")
-          print("| --- | --- | --- | --- |")
-          for item in data.get("nodes", []):
-              print(f"| `{item['modelo']}` | `{item['url']}` | {item['status']} | `{item.get('remote_model_id', '-')}` |")
-          print("")
-          print(f"- **Registro directo en Unsloth Studio:** `{data.get('unsloth_registration_mode', 'unknown')}`")
-          if data.get("litellm_proxy_url"):
-              print(f"- **Proxy LiteLLM unificado local:** `{data['litellm_proxy_url']}`")
-          PY
-            fi
+            echo "- **Estado:** Activo (${DURACION_MINUTOS} minutos)"
+            echo "- **Entrega:** URL enviada por Telegram privado (ocultada de logs públicos)"
+            echo "- **Protección:** Nginx Basic Auth + `CLUSTER_API_KEY` en GitHub Secrets + coordinación R2 privada"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Mantener Hub activo durante la sesión
         run: |
-          TOTAL_SECONDS=$((DURACION_MINUTOS * 60))
-          echo "Hub Unsloth Studio activo por ${DURACION_MINUTOS} minutos (${TOTAL_SECONDS}s)..."
+          TOTAL_SECONDS=$(( ${{ steps.duracion.outputs.minutos }} * 60 ))
+          echo "Hub Unsloth Studio activo por ${{ steps.duracion.outputs.minutos }} minutos (${TOTAL_SECONDS}s)..."
           sleep "$TOTAL_SECONDS"
 
-      - name: Cerrar Issue de coordinación y apagar servicios
+      - name: Limpiar R2 temporal y apagar servicios
         if: always()
         run: |
           [[ -n "${HUB_TUNNEL_PID:-}" ]] && kill "$HUB_TUNNEL_PID" 2>/dev/null || true
@@ -405,6 +453,6 @@ jobs:
           if [[ -f litellm.pid ]]; then
             kill "$(cat litellm.pid)" 2>/dev/null || true
           fi
-          gh issue close "$ISSUE_NUMBER" \
-            --repo "$GITHUB_REPOSITORY" \
-            --comment "Sesión de Unsloth Cluster finalizada automáticamente (Run ID: \`${{ github.run_id }}\`)." || true
+          for name in GPT-OSS-20B Gemma-4-26B-A4B Qwen4-35B-A3B; do
+            python3 pipeline/r2_storage.py delete --key "${R2_CLUSTER_PREFIX}/${name}.json" 2>/dev/null || true
+          done
