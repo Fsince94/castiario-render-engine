@@ -1,0 +1,405 @@
+name: Unsloth Multi-Runner Cluster (Hub & Spoke)
+
+on:
+  workflow_dispatch:
+    inputs:
+      duracion_minutos:
+        description: "Tiempo activo del clúster en minutos (default 45, máximo 330)"
+        required: false
+        type: number
+        default: 45
+      ejecutar_benchmark:
+        description: "Ejecutar benchmark de velocidad y lógica antes de abrir el chat"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  preparar_coordinacion:
+    name: Preparar Issue de coordinación
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      issue_number: ${{ steps.crear_issue.outputs.issue_number }}
+      duracion_minutos: ${{ steps.validar_inputs.outputs.duracion_minutos }}
+    steps:
+      - name: Validar y acotar duración
+        id: validar_inputs
+        env:
+          RAW_MINUTES: ${{ inputs.duracion_minutos }}
+        run: |
+          MINUTES=$(python3 -c '
+          import os
+          try:
+              val = int(float(os.environ.get("RAW_MINUTES", "45")))
+          except ValueError:
+              val = 45
+          print(max(1, min(330, val)))
+          ')
+          echo "duracion_minutos=${MINUTES}" >> "$GITHUB_OUTPUT"
+          echo "Duración efectiva de la sesión: ${MINUTES} minutos"
+
+      - name: Crear Issue de coordinación
+        id: crear_issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ISSUE_URL=$(gh issue create \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Unsloth Cluster Session - ${{ github.run_id }}" \
+            --body "Issue automático de coordinación para la sesión Hub & Spoke de Unsloth Studio (Run ID: \`${{ github.run_id }}\`).
+
+          Los nodos trabajadores publicarán sus URLs \`trycloudflare.com\` como comentarios JSON aquí. Este Issue se cerrará automáticamente al terminar la sesión.")
+          ISSUE_NUMBER="${ISSUE_URL##*/}"
+          echo "issue_number=${ISSUE_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "Issue de coordinación creado: #${ISSUE_NUMBER} (${ISSUE_URL})"
+
+  nodos_modelos:
+    name: "Nodo ${{ matrix.nombre }}"
+    needs: preparar_coordinacion
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - nombre: GPT-OSS-20B
+            hf_repo: "HauhauCS/GPT-OSS-20B-Uncensored-HauhauCS-Balanced:IQ4_NL"
+            flags: "--reasoning-effort low"
+          - nombre: Gemma-4-26B-A4B
+            hf_repo: "DuoNeural/Gemma-4-26B-A4B-Abliterated-GGUF:Q3_K_M"
+            flags: ""
+          - nombre: Qwen4-35B-A3B
+            hf_repo: "huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF:UD-IQ2_XXS"
+            flags: "--spec-type draft-mtp"
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CLUSTER_API_KEY: "sk-unsloth-cluster"
+      ISSUE_NUMBER: ${{ needs.preparar_coordinacion.outputs.issue_number }}
+      DURACION_MINUTOS: ${{ needs.preparar_coordinacion.outputs.duracion_minutos }}
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+
+      - name: Liberar espacio en disco para modelos GGUF grandes
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost || true
+          df -h /
+
+      - name: Resolver última release ubuntu-x64 de ggml-org/llama.cpp
+        id: llama_release
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os, urllib.request
+
+          req = urllib.request.Request(
+              "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest",
+              headers={
+                  "Accept": "application/vnd.github+json",
+                  "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                  "User-Agent": "unsloth-cluster-workflow",
+              },
+          )
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              data = json.load(resp)
+
+          tag = data["tag_name"]
+          asset_url = ""
+          asset_name = ""
+          for asset in data.get("assets", []):
+              name = asset.get("name", "")
+              if "bin-ubuntu-x64" in name and (name.endswith(".tar.gz") or name.endswith(".zip")):
+                  if "vulkan" not in name.lower() and "rocm" not in name.lower() and "cuda" not in name.lower():
+                      asset_url = asset["browser_download_url"]
+                      asset_name = name
+                      break
+
+          if not asset_url:
+              raise SystemExit("No se encontró binario bin-ubuntu-x64 CPU en la última release de llama.cpp")
+
+          print(f"tag={tag}")
+          print(f"asset_url={asset_url}")
+          print(f"asset_name={asset_name}")
+          PY
+
+      - name: Cachear binario precompilado de llama-server
+        id: cache_llama
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/llama-cpp
+          key: llama-cpp-ubuntu-x64-${{ steps.llama_release.outputs.tag }}
+
+      - name: Descargar y extraer llama-server si no está en caché
+        if: steps.cache_llama.outputs.cache-hit != 'true'
+        env:
+          ASSET_URL: ${{ steps.llama_release.outputs.asset_url }}
+          ASSET_NAME: ${{ steps.llama_release.outputs.asset_name }}
+        run: |
+          mkdir -p ~/.cache/llama-cpp
+          curl -fSL "$ASSET_URL" -o "/tmp/${ASSET_NAME}"
+          if [[ "$ASSET_NAME" == *.tar.gz ]]; then
+            tar -xzf "/tmp/${ASSET_NAME}" -C ~/.cache/llama-cpp
+          else
+            unzip -q -o "/tmp/${ASSET_NAME}" -d ~/.cache/llama-cpp
+          fi
+          rm -f "/tmp/${ASSET_NAME}"
+
+      - name: Iniciar llama-server en segundo plano y esperar healthcheck
+        env:
+          HF_REPO: ${{ matrix.hf_repo }}
+          MODEL_NAME: ${{ matrix.nombre }}
+          EXTRA_FLAGS: ${{ matrix.flags }}
+        run: |
+          LLAMA_BIN=$(find ~/.cache/llama-cpp -type f -name "llama-server" | head -n 1)
+          if [[ -z "$LLAMA_BIN" ]]; then
+            echo "ERROR: No se encontró el binario llama-server en ~/.cache/llama-cpp"
+            exit 1
+          fi
+          chmod +x "$LLAMA_BIN"
+          LLAMA_DIR=$(dirname "$LLAMA_BIN")
+          export LD_LIBRARY_PATH="${LLAMA_DIR}:${LD_LIBRARY_PATH:-}"
+
+          # shellcheck disable=SC2086
+          "$LLAMA_BIN" \
+            -hf "$HF_REPO" \
+            -t 4 \
+            -c 4096 \
+            --host 127.0.0.1 \
+            --port 8080 \
+            --api-key "$CLUSTER_API_KEY" \
+            --alias "$MODEL_NAME" \
+            $EXTRA_FLAGS > llama-server.log 2>&1 &
+
+          SERVER_PID=$!
+          echo "SERVER_PID=${SERVER_PID}" >> "$GITHUB_ENV"
+          echo "llama-server iniciado (PID ${SERVER_PID}) con ${HF_REPO}. Esperando /health..."
+
+          MAX_WAIT=1200
+          ELAPSED=0
+          while (( ELAPSED < MAX_WAIT )); do
+            if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+              echo "ERROR: llama-server terminó inesperadamente."
+              tail -n 60 llama-server.log || true
+              exit 1
+            fi
+            HEALTH=$(curl -sf http://127.0.0.1:8080/health || true)
+            if echo "$HEALTH" | grep -qi '"ok"'; then
+              echo "llama-server listo (${ELAPSED}s): ${HEALTH}"
+              exit 0
+            fi
+            sleep 5
+            ELAPSED=$((ELAPSED + 5))
+          done
+
+          echo "ERROR: Timeout esperando healthcheck de llama-server tras ${MAX_WAIT}s."
+          tail -n 60 llama-server.log || true
+          exit 1
+
+      - name: Ejecutar benchmark del modelo
+        if: ${{ inputs.ejecutar_benchmark }}
+        env:
+          MODEL_NAME: ${{ matrix.nombre }}
+        run: |
+          python3 scripts/evaluar_modelo.py \
+            --url "http://127.0.0.1:8080" \
+            --api-key "$CLUSTER_API_KEY" \
+            --model "$MODEL_NAME" \
+            --output "benchmark-${MODEL_NAME}.json"
+
+      - name: Subir resultado del benchmark como artifact
+        if: ${{ inputs.ejecutar_benchmark }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-${{ matrix.nombre }}
+          path: benchmark-${{ matrix.nombre }}.json
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Abrir túnel Cloudflare y publicar URL en el Issue de coordinación
+        env:
+          MODEL_NAME: ${{ matrix.nombre }}
+        run: |
+          curl -fSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64" -o ./cloudflared
+          chmod +x ./cloudflared
+          ./cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8080 > tunnel.log 2>&1 &
+          TUNNEL_PID=$!
+          echo "TUNNEL_PID=${TUNNEL_PID}" >> "$GITHUB_ENV"
+
+          TUNNEL_URL=""
+          for _ in $(seq 1 30); do
+            TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' tunnel.log | head -n 1 || true)
+            if [[ -n "$TUNNEL_URL" ]]; then
+              break
+            fi
+            sleep 2
+          done
+
+          if [[ -z "$TUNNEL_URL" ]]; then
+            echo "ERROR: No se pudo extraer la URL de trycloudflare.com"
+            cat tunnel.log || true
+            exit 1
+          fi
+
+          PAYLOAD=$(TUNNEL_URL="$TUNNEL_URL" python3 -c '
+          import json, os
+          print(json.dumps({"modelo": os.environ["MODEL_NAME"], "url": os.environ["TUNNEL_URL"] + "/v1"}))
+          ')
+
+          gh issue comment "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --body "$PAYLOAD"
+          echo "Publicado en Issue #${ISSUE_NUMBER}: ${PAYLOAD}"
+
+      - name: Mantener nodo activo durante la sesión
+        run: |
+          TOTAL_SECONDS=$((DURACION_MINUTOS * 60))
+          echo "Nodo ${{ matrix.nombre }} activo por ${DURACION_MINUTOS} minutos (${TOTAL_SECONDS}s)..."
+          sleep "$TOTAL_SECONDS"
+
+      - name: Apagado limpio del nodo
+        if: always()
+        run: |
+          [[ -n "${TUNNEL_PID:-}" ]] && kill "$TUNNEL_PID" 2>/dev/null || true
+          [[ -n "${SERVER_PID:-}" ]] && kill "$SERVER_PID" 2>/dev/null || true
+
+  hub_unsloth_studio:
+    name: Hub Unsloth Studio
+    needs: preparar_coordinacion
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GITHUB_TOKEN: ${{ github.token }}
+      CLUSTER_API_KEY: "sk-unsloth-cluster"
+      ISSUE_NUMBER: ${{ needs.preparar_coordinacion.outputs.issue_number }}
+      DURACION_MINUTOS: ${{ needs.preparar_coordinacion.outputs.duracion_minutos }}
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Instalar Unsloth Studio y LiteLLM proxy
+        run: |
+          pip install --quiet --upgrade pip uv "litellm[proxy]" pyyaml
+          curl -fsSL https://unsloth.ai/install.sh | sh || pip install --quiet unsloth
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.unsloth/bin" >> "$GITHUB_PATH"
+
+      - name: Arrancar Unsloth Studio en segundo plano (127.0.0.1:8888)
+        run: |
+          export PATH="$HOME/.local/bin:$HOME/.unsloth/bin:$PATH"
+          if command -v unsloth >/dev/null 2>&1; then
+            unsloth studio -H 127.0.0.1 -p 8888 > unsloth-studio.log 2>&1 &
+          else
+            python3 -m unsloth.studio --host 127.0.0.1 --port 8888 > unsloth-studio.log 2>&1 &
+          fi
+          STUDIO_PID=$!
+          echo "STUDIO_PID=${STUDIO_PID}" >> "$GITHUB_ENV"
+
+          for i in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:8888 >/dev/null 2>&1; then
+              echo "Unsloth Studio listo en http://127.0.0.1:8888 (${i}x2s)"
+              exit 0
+            fi
+            if ! kill -0 "$STUDIO_PID" 2>/dev/null; then
+              echo "ERROR: Unsloth Studio terminó inesperadamente."
+              tail -n 60 unsloth-studio.log || true
+              exit 1
+            fi
+            sleep 2
+          done
+
+          echo "AVISO: Unsloth Studio tardó más de 120s en responder en :8888. Últimas líneas de log:"
+          tail -n 40 unsloth-studio.log || true
+
+      - name: Descubrir nodos trabajadores y conectarlos a Unsloth Studio
+        run: |
+          python3 scripts/conectar_unsloth.py \
+            --unsloth-url "http://127.0.0.1:8888" \
+            --api-key "$CLUSTER_API_KEY" \
+            --litellm-port 8000 \
+            --output "cluster_endpoints.json"
+
+      - name: Exponer Unsloth Studio por túnel Cloudflare
+        run: |
+          curl -fSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64" -o ./cloudflared
+          chmod +x ./cloudflared
+          ./cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8888 > hub-tunnel.log 2>&1 &
+          HUB_TUNNEL_PID=$!
+          echo "HUB_TUNNEL_PID=${HUB_TUNNEL_PID}" >> "$GITHUB_ENV"
+
+          STUDIO_PUBLIC_URL=""
+          for _ in $(seq 1 30); do
+            STUDIO_PUBLIC_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' hub-tunnel.log | head -n 1 || true)
+            if [[ -n "$STUDIO_PUBLIC_URL" ]]; then
+              break
+            fi
+            sleep 2
+          done
+
+          if [[ -z "$STUDIO_PUBLIC_URL" ]]; then
+            echo "ERROR: No se pudo abrir el túnel Cloudflare para Unsloth Studio."
+            cat hub-tunnel.log || true
+            exit 1
+          fi
+
+          echo "======================================================================"
+          echo "  UNSLOTH STUDIO URL PRINCIPAL: ${STUDIO_PUBLIC_URL}"
+          echo "  API KEY DEL CLÚSTER:          ${CLUSTER_API_KEY}"
+          echo "  DURACIÓN DE LA SESIÓN:        ${DURACION_MINUTOS} minutos"
+          echo "======================================================================"
+
+          {
+            echo "# Unsloth Studio Cluster — Sesión Activa"
+            echo ""
+            echo "## URL Principal de Unsloth Studio"
+            echo ""
+            echo "### ${STUDIO_PUBLIC_URL}"
+            echo ""
+            echo "- **Duración programada:** ${DURACION_MINUTOS} minutos"
+            echo "- **Issue de coordinación:** #${ISSUE_NUMBER}"
+            echo "- **API Key del clúster:** \`${CLUSTER_API_KEY}\`"
+            echo ""
+            if [[ -f cluster_endpoints.json ]]; then
+              python3 - <<'PY'
+          import json
+          with open("cluster_endpoints.json", "r", encoding="utf-8") as f:
+              data = json.load(f)
+          print("## Nodos Conectados")
+          print("")
+          print("| Modelo | Endpoint | Estado | Model ID |")
+          print("| --- | --- | --- | --- |")
+          for item in data.get("nodes", []):
+              print(f"| `{item['modelo']}` | `{item['url']}` | {item['status']} | `{item.get('remote_model_id', '-')}` |")
+          print("")
+          print(f"- **Registro directo en Unsloth Studio:** `{data.get('unsloth_registration_mode', 'unknown')}`")
+          if data.get("litellm_proxy_url"):
+              print(f"- **Proxy LiteLLM unificado local:** `{data['litellm_proxy_url']}`")
+          PY
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Mantener Hub activo durante la sesión
+        run: |
+          TOTAL_SECONDS=$((DURACION_MINUTOS * 60))
+          echo "Hub Unsloth Studio activo por ${DURACION_MINUTOS} minutos (${TOTAL_SECONDS}s)..."
+          sleep "$TOTAL_SECONDS"
+
+      - name: Cerrar Issue de coordinación y apagar servicios
+        if: always()
+        run: |
+          [[ -n "${HUB_TUNNEL_PID:-}" ]] && kill "$HUB_TUNNEL_PID" 2>/dev/null || true
+          [[ -n "${STUDIO_PID:-}" ]] && kill "$STUDIO_PID" 2>/dev/null || true
+          if [[ -f litellm.pid ]]; then
+            kill "$(cat litellm.pid)" 2>/dev/null || true
+          fi
+          gh issue close "$ISSUE_NUMBER" \
+            --repo "$GITHUB_REPOSITORY" \
+            --comment "Sesión de Unsloth Cluster finalizada automáticamente (Run ID: \`${{ github.run_id }}\`)." || true
