@@ -1,6 +1,11 @@
 name: Unsloth Multi-Runner Cluster (Hub & Spoke Privado)
 
 on:
+  schedule:
+    # Maracay (VET = UTC-4): 3 bloques diarios de 3 horas (9 horas/día)
+    - cron: "0 11 * * *"  # 07:00 - 10:00 VET
+    - cron: "0 18 * * *"  # 14:00 - 17:00 VET
+    - cron: "0 22 * * *"  # 18:00 - 21:00 VET
   workflow_dispatch:
     inputs:
       duracion_minutos:
@@ -53,13 +58,16 @@ jobs:
         id: duracion
         env:
           RAW_MINUTES: ${{ inputs.duracion_minutos }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           MINUTES=$(python3 -c '
           import os
+          default_val = 180 if os.environ.get("EVENT_NAME") == "schedule" else 45
+          raw = os.environ.get("RAW_MINUTES", "").strip()
           try:
-              val = int(float(os.environ.get("RAW_MINUTES", "45")))
+              val = int(float(raw)) if raw else default_val
           except ValueError:
-              val = 45
+              val = default_val
           print(max(1, min(330, val)))
           ')
           echo "minutos=${MINUTES}" >> "$GITHUB_OUTPUT"
@@ -276,13 +284,16 @@ jobs:
         id: duracion
         env:
           RAW_MINUTES: ${{ inputs.duracion_minutos }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           MINUTES=$(python3 -c '
           import os
+          default_val = 180 if os.environ.get("EVENT_NAME") == "schedule" else 45
+          raw = os.environ.get("RAW_MINUTES", "").strip()
           try:
-              val = int(float(os.environ.get("RAW_MINUTES", "45")))
+              val = int(float(raw)) if raw else default_val
           except ValueError:
-              val = 45
+              val = default_val
           print(max(1, min(330, val)))
           ')
           echo "minutos=${MINUTES}" >> "$GITHUB_OUTPUT"
