@@ -308,7 +308,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 350
     env:
-      UNSLOTH_STUDIO_AUTH_TOKEN: ${{ secrets.CLUSTER_API_KEY }}
       CLUSTER_UI_USER: ${{ secrets.CLUSTER_UI_USER }}
       CLUSTER_UI_PASS: ${{ secrets.CLUSTER_UI_PASS }}
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -340,38 +339,53 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Instalar Unsloth Studio, LiteLLM proxy y Nginx Basic Auth
+      - name: Instalar Unsloth Studio, LiteLLM proxy y Nginx
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq nginx apache2-utils
+          sudo apt-get install -y -qq nginx
           pip install --quiet --upgrade pip uv "litellm[proxy]" pyyaml
           curl -fsSL https://unsloth.ai/install.sh | sh || pip install --quiet unsloth
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           echo "$HOME/.unsloth/bin" >> "$GITHUB_PATH"
 
-      - name: Configurar Nginx Reverse Proxy con Basic Auth en 127.0.0.1:8889
+      - name: Configurar Nginx Cookie Gate en 127.0.0.1:8889 (sin conflicto Authorization)
         run: |
-          sudo htpasswd -bc /etc/nginx/.htpasswd_unsloth "$CLUSTER_UI_USER" "$CLUSTER_UI_PASS"
-          sudo tee /etc/nginx/sites-available/unsloth-auth.conf >/dev/null <<'EOF'
-          server {
+          python3 - <<'PY'
+          import os
+          key = os.environ["CLUSTER_UI_PASS"]
+          conf = f"""server {{
               listen 127.0.0.1:8889;
               server_name _;
 
-              auth_basic "Unsloth Cluster Privado";
-              auth_basic_user_file /etc/nginx/.htpasswd_unsloth;
+              location = /gate {{
+                  if ($arg_key != "{key}") {{
+                      return 403 "Forbidden\\n";
+                  }}
+                  add_header Set-Cookie "unsloth_gate={key}; Path=/; HttpOnly; SameSite=Lax; Max-Age=21600" always;
+                  return 302 /;
+              }}
 
-              location / {
+              location / {{
+                  if ($cookie_unsloth_gate != "{key}") {{
+                      return 403 "Access denied. Open the private link sent to Telegram.\\n";
+                  }}
                   proxy_pass http://127.0.0.1:8888;
                   proxy_http_version 1.1;
                   proxy_set_header Upgrade $http_upgrade;
                   proxy_set_header Connection "upgrade";
                   proxy_set_header Host $host;
                   proxy_set_header X-Real-IP $remote_addr;
+                  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                  proxy_set_header X-Forwarded-Proto https;
                   proxy_read_timeout 600s;
                   proxy_send_timeout 600s;
-              }
-          }
-          EOF
+              }}
+          }}
+          """
+          with open("/tmp/unsloth-auth.conf", "w", encoding="utf-8") as fh:
+              fh.write(conf)
+          PY
+          sudo mv /tmp/unsloth-auth.conf /etc/nginx/sites-available/unsloth-auth.conf
           sudo rm -f /etc/nginx/sites-enabled/default
           sudo ln -sf /etc/nginx/sites-available/unsloth-auth.conf /etc/nginx/sites-enabled/unsloth-auth.conf
           sudo nginx -t
@@ -417,10 +431,20 @@ jobs:
             --quiet-urls \
             --output "cluster_endpoints.json"
 
-      - name: Exponer Hub protegido por Basic Auth y enviar URL por Telegram privado
+      - name: Verificar Nginx Cookie Gate y enviar enlace mágico por Telegram privado
         env:
           DURACION_MINUTOS: ${{ steps.duracion.outputs.minutos }}
         run: |
+          CODE_LOCKED=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8889/)
+          CODE_GATE=$(curl -s -o /dev/null -w "%{http_code}" -c /tmp/gate.cookies "http://127.0.0.1:8889/gate?key=${CLUSTER_UI_PASS}")
+          CODE_OPEN=$(curl -s -o /dev/null -w "%{http_code}" -b /tmp/gate.cookies http://127.0.0.1:8889/)
+          rm -f /tmp/gate.cookies
+          echo "Nginx Cookie Gate self-test: locked=${CODE_LOCKED} gate=${CODE_GATE} open=${CODE_OPEN}"
+          if [[ "$CODE_LOCKED" != "403" || "$CODE_GATE" != "302" || "$CODE_OPEN" == "403" || "$CODE_OPEN" == "401" || "$CODE_OPEN" == "502" ]]; then
+            echo "ERROR: Falló self-test de Nginx Cookie Gate"
+            exit 1
+          fi
+
           curl -fSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64" -o ./cloudflared
           chmod +x ./cloudflared
           ./cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8889 > hub-tunnel.log 2>&1 &
@@ -445,27 +469,37 @@ jobs:
           echo "::add-mask::${STUDIO_PUBLIC_URL}"
 
           STUDIO_PUBLIC_URL="$STUDIO_PUBLIC_URL" python3 - <<'PY'
-          import json, os, urllib.request
+          import html, json, os, urllib.parse, urllib.request
 
           with open("cluster_endpoints.json", "r", encoding="utf-8") as fh:
               data = json.load(fh)
 
+          magic_url = f"{os.environ['STUDIO_PUBLIC_URL']}/gate?key={urllib.parse.quote(os.environ['CLUSTER_UI_PASS'], safe='')}"
+          reg_mode = html.escape(str(data.get("unsloth_registration_mode", "unknown")))
           lines = [
-              "🔐 *Unsloth Studio Cluster Privado*",
+              "🔐 <b>Unsloth Studio Cluster Privado</b>",
               "",
-              f"• *URL:* {os.environ['STUDIO_PUBLIC_URL']}",
-              f"• *Duración:* {os.environ['DURACION_MINUTOS']} min",
-              f"• *Registro:* `{data.get('unsloth_registration_mode', 'unknown')}`",
+              f'• <b>Abrir Unsloth Studio (1 clic):</b> <a href="{html.escape(magic_url)}">Entrar con llave privada</a>',
+              f"• <b>Enlace directo:</b> <code>{html.escape(magic_url)}</code>",
+              f"• <b>Duración:</b> {html.escape(os.environ['DURACION_MINUTOS'])} min",
+              f"• <b>Registro:</b> <code>{reg_mode}</code>",
               "",
-              "*Nodos conectados:*",
+              "<b>Nodos conectados:</b>",
           ]
           for node in data.get("nodes", []):
-              lines.append(f"• `{node['modelo']}`: {node['status']} (`{node.get('remote_model_id', '-')}`)")
+              m = html.escape(str(node["modelo"]))
+              st = html.escape(str(node["status"]))
+              rid = html.escape(str(node.get("remote_model_id", "-")))
+              lines.append(f"• <code>{m}</code>: {st} (<code>{rid}</code>)")
+          lines.extend([
+              "",
+              "<i>Al abrir el enlace se guarda tu cookie privada automáticamente (sin popup Basic Auth).</i>",
+          ])
 
           payload = json.dumps({
               "chat_id": os.environ["TELEGRAM_ADMIN_ID"],
               "text": "\n".join(lines),
-              "parse_mode": "Markdown",
+              "parse_mode": "HTML",
               "disable_web_page_preview": True,
           }).encode("utf-8")
 
@@ -478,15 +512,15 @@ jobs:
           with urllib.request.urlopen(req, timeout=20) as resp:
               if resp.status != 200:
                   raise SystemExit(f"Telegram devolvió status {resp.status}")
-          print("URL privada enviada correctamente al Telegram del administrador.")
+          print("URL privada (magic link) enviada correctamente al Telegram del administrador.")
           PY
 
           {
             echo "# Unsloth Studio Cluster — Sesión Privada Activa"
             echo ""
             echo "- **Estado:** Activo (${DURACION_MINUTOS} minutos)"
-            echo "- **Entrega:** URL enviada por Telegram privado (ocultada de logs públicos)"
-            echo "- **Protección:** Nginx Basic Auth + `CLUSTER_API_KEY` en GitHub Secrets + coordinación R2 privada"
+            echo "- **Entrega:** Enlace mágico enviado por Telegram privado (ocultado de logs públicos)"
+            echo "- **Protección:** Nginx Cookie Gate (403 sin llave) + CLUSTER_API_KEY en GitHub Secrets + coordinación R2 privada"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Mantener Hub activo durante la sesión
