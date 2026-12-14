@@ -68,7 +68,7 @@ jobs:
       matrix:
         include:
           - nombre: GPT-OSS-20B
-            hf_repo: "HauhauCS/GPT-OSS-20B-Uncensored-HauhauCS-Balanced:IQ4_NL"
+            hf_repo: "HauhauCS/GPT-OSS-20B-Uncensored-HauhauCS-Balanced"
             flags: "--reasoning-effort low"
           - nombre: Gemma-4-26B-A4B
             hf_repo: "DuoNeural/Gemma-4-26B-A4B-Abliterated-GGUF:Q3_K_M"
@@ -98,7 +98,7 @@ jobs:
           import json, os, urllib.request
 
           req = urllib.request.Request(
-              "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest",
+              "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15",
               headers={
                   "Accept": "application/vnd.github+json",
                   "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
@@ -106,21 +106,26 @@ jobs:
               },
           )
           with urllib.request.urlopen(req, timeout=30) as resp:
-              data = json.load(resp)
+              releases = json.load(resp)
 
-          tag = data["tag_name"]
+          tag = ""
           asset_url = ""
           asset_name = ""
-          for asset in data.get("assets", []):
-              name = asset.get("name", "")
-              if "bin-ubuntu-x64" in name and (name.endswith(".tar.gz") or name.endswith(".zip")):
-                  if "vulkan" not in name.lower() and "rocm" not in name.lower() and "cuda" not in name.lower():
-                      asset_url = asset["browser_download_url"]
-                      asset_name = name
-                      break
+          for rel in releases:
+              for asset in rel.get("assets", []):
+                  name = asset.get("name", "")
+                  low = name.lower()
+                  if "bin-ubuntu-x64" in low and (low.endswith(".tar.gz") or low.endswith(".zip")):
+                      if not any(gpu in low for gpu in ("vulkan", "rocm", "cuda", "sycl", "kompute")):
+                          tag = rel["tag_name"]
+                          asset_url = asset["browser_download_url"]
+                          asset_name = name
+                          break
+              if asset_url:
+                  break
 
           if not asset_url:
-              raise SystemExit("No se encontró binario bin-ubuntu-x64 CPU en la última release de llama.cpp")
+              raise SystemExit("No se encontró binario bin-ubuntu-x64 CPU en las últimas 15 releases de llama.cpp")
 
           print(f"tag={tag}")
           print(f"asset_url={asset_url}")
