@@ -18,6 +18,16 @@ on:
         required: false
         type: boolean
         default: true
+      modelos:
+        description: "Modelos a lanzar (all o un solo modelo para pruebas)"
+        required: false
+        type: choice
+        default: all
+        options:
+          - all
+          - Qwen4-35B-A3B
+          - GPT-OSS-20B
+          - Gemma-4-26B-A4B
 
 permissions:
   contents: read
@@ -145,6 +155,7 @@ jobs:
           rm -f "/tmp/${ASSET_NAME}"
 
       - name: Descargar GGUF en paralelo con aria2c (anti-stall)
+        if: ${{ inputs.modelos == '' || inputs.modelos == 'all' || inputs.modelos == matrix.nombre }}
         env:
           MODEL_URLS: ${{ matrix.model_urls }}
         run: |
@@ -169,6 +180,7 @@ jobs:
           ls -lh /tmp/models
 
       - name: Iniciar llama-server en segundo plano y esperar healthcheck
+        if: ${{ inputs.modelos == '' || inputs.modelos == 'all' || inputs.modelos == matrix.nombre }}
         env:
           MODEL_ENTRY: ${{ matrix.model_entry }}
           MODEL_NAME: ${{ matrix.nombre }}
@@ -250,22 +262,32 @@ jobs:
           retention-days: 7
 
       - name: Abrir túnel Cloudflare y registrar endpoint en R2 privado
+        if: ${{ inputs.modelos == '' || inputs.modelos == 'all' || inputs.modelos == matrix.nombre }}
         env:
           MODEL_NAME: ${{ matrix.nombre }}
         run: |
           curl -fSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64" -o ./cloudflared
           chmod +x ./cloudflared
-          ./cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8080 > tunnel.log 2>&1 &
-          TUNNEL_PID=$!
-          echo "TUNNEL_PID=${TUNNEL_PID}" >> "$GITHUB_ENV"
 
           TUNNEL_URL=""
-          for _ in $(seq 1 30); do
-            TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' tunnel.log | head -n 1 || true)
+          for attempt in 1 2 3; do
+            rm -f tunnel.log
+            ./cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:8080 > tunnel.log 2>&1 &
+            TUNNEL_PID=$!
+            for _ in $(seq 1 30); do
+              TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' tunnel.log | head -n 1 || true)
+              if [[ -n "$TUNNEL_URL" ]]; then
+                break
+              fi
+              sleep 2
+            done
             if [[ -n "$TUNNEL_URL" ]]; then
+              echo "TUNNEL_PID=${TUNNEL_PID}" >> "$GITHUB_ENV"
               break
             fi
-            sleep 2
+            echo "AVISO: intento ${attempt}/3 de cloudflared sin URL; reintentando..."
+            kill "$TUNNEL_PID" 2>/dev/null || true
+            sleep 5
           done
 
           if [[ -z "$TUNNEL_URL" ]]; then
@@ -292,6 +314,7 @@ jobs:
           echo "Endpoint de ${MODEL_NAME} registrado de forma privada en R2."
 
       - name: Mantener nodo activo durante la sesión
+        if: ${{ inputs.modelos == '' || inputs.modelos == 'all' || inputs.modelos == matrix.nombre }}
         run: |
           TOTAL_SECONDS=$(( ${{ steps.duracion.outputs.minutos }} * 60 ))
           echo "Nodo ${{ matrix.nombre }} activo por ${{ steps.duracion.outputs.minutos }} minutos (${TOTAL_SECONDS}s)..."
@@ -378,7 +401,12 @@ jobs:
           exit 1
 
       - name: Descubrir nodos desde R2 privado y levantar proxy LiteLLM local
+        env:
+          SELECTED_MODELS: ${{ inputs.modelos }}
         run: |
+          if [[ -n "$SELECTED_MODELS" && "$SELECTED_MODELS" != "all" ]]; then
+            export EXPECTED_MODELS="$SELECTED_MODELS"
+          fi
           python3 scripts/conectar_unsloth.py \
             --source r2 \
             --r2-prefix "$R2_CLUSTER_PREFIX" \
