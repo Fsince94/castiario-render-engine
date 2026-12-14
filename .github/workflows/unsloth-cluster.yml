@@ -40,13 +40,16 @@ jobs:
       matrix:
         include:
           - nombre: GPT-OSS-20B
-            hf_repo: "HauhauCS/GPT-OSS-20B-Uncensored-HauhauCS-Balanced"
+            model_urls: "https://huggingface.co/HauhauCS/GPT-OSS-20B-Uncensored-HauhauCS-Balanced/resolve/main/GPT-OSS-20B-Uncensored-HauhauCS-MXFP4-Balanced.gguf"
+            model_entry: "GPT-OSS-20B-Uncensored-HauhauCS-MXFP4-Balanced.gguf"
             flags: "--reasoning-effort low"
           - nombre: Gemma-4-26B-A4B
-            hf_repo: "DuoNeural/Gemma-4-26B-A4B-Abliterated-GGUF:Q3_K_M"
+            model_urls: "https://huggingface.co/DuoNeural/Gemma-4-26B-A4B-Abliterated-GGUF/resolve/main/Gemma-4-26B-A4B-Abliterated.Q3_K_M.gguf"
+            model_entry: "Gemma-4-26B-A4B-Abliterated.Q3_K_M.gguf"
             flags: ""
           - nombre: Qwen4-35B-A3B
-            hf_repo: "huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF:UD-IQ2_XXS"
+            model_urls: "https://huggingface.co/huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF/resolve/main/unsloth/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf https://huggingface.co/huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF/resolve/main/unsloth/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf"
+            model_entry: "Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf"
             flags: "--spec-type draft-mtp"
     env:
       GH_TOKEN: ${{ github.token }}
@@ -141,9 +144,33 @@ jobs:
           fi
           rm -f "/tmp/${ASSET_NAME}"
 
+      - name: Descargar GGUF en paralelo con aria2c (anti-stall)
+        env:
+          MODEL_URLS: ${{ matrix.model_urls }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq aria2
+          mkdir -p /tmp/models
+          for url in $MODEL_URLS; do
+            fname=$(basename "$url")
+            echo "Descargando ${fname} con aria2c (8 conexiones)..."
+            aria2c \
+              --dir=/tmp/models \
+              --out="$fname" \
+              -x 8 -s 8 -k 4M \
+              --file-allocation=none \
+              --max-tries=5 \
+              --retry-wait=3 \
+              --lowest-speed-limit=2M \
+              --summary-interval=15 \
+              --console-log-level=notice \
+              "$url"
+          done
+          ls -lh /tmp/models
+
       - name: Iniciar llama-server en segundo plano y esperar healthcheck
         env:
-          HF_REPO: ${{ matrix.hf_repo }}
+          MODEL_ENTRY: ${{ matrix.model_entry }}
           MODEL_NAME: ${{ matrix.nombre }}
           EXTRA_FLAGS: ${{ matrix.flags }}
         run: |
@@ -156,9 +183,15 @@ jobs:
           LLAMA_DIR=$(dirname "$LLAMA_BIN")
           export LD_LIBRARY_PATH="${LLAMA_DIR}:${LD_LIBRARY_PATH:-}"
 
+          MODEL_PATH="/tmp/models/${MODEL_ENTRY}"
+          if [[ ! -f "$MODEL_PATH" ]]; then
+            echo "ERROR: No existe el archivo GGUF ${MODEL_PATH}"
+            exit 1
+          fi
+
           # shellcheck disable=SC2086
           "$LLAMA_BIN" \
-            -hf "$HF_REPO" \
+            -m "$MODEL_PATH" \
             -t 4 \
             -c 4096 \
             --host 127.0.0.1 \
@@ -169,9 +202,9 @@ jobs:
 
           SERVER_PID=$!
           echo "SERVER_PID=${SERVER_PID}" >> "$GITHUB_ENV"
-          echo "llama-server iniciado (PID ${SERVER_PID}) con ${HF_REPO}. Esperando /health..."
+          echo "llama-server iniciado (PID ${SERVER_PID}) con ${MODEL_PATH}. Esperando /health..."
 
-          MAX_WAIT=1200
+          MAX_WAIT=240
           ELAPSED=0
           while (( ELAPSED < MAX_WAIT )); do
             if ! kill -0 "$SERVER_PID" 2>/dev/null; then
@@ -183,6 +216,10 @@ jobs:
             if echo "$HEALTH" | grep -qi '"ok"'; then
               echo "llama-server listo (${ELAPSED}s)"
               exit 0
+            fi
+            if (( ELAPSED > 0 && ELAPSED % 30 == 0 )); then
+              echo "[${ELAPSED}s] Aún cargando modelo en RAM..."
+              tail -n 5 llama-server.log || true
             fi
             sleep 5
             ELAPSED=$((ELAPSED + 5))
@@ -375,6 +412,8 @@ jobs:
             --unsloth-url "http://127.0.0.1:8888" \
             --api-key "$CLUSTER_API_KEY" \
             --litellm-port 8000 \
+            --max-wait 420 \
+            --grace-after-partial 90 \
             --quiet-urls \
             --output "cluster_endpoints.json"
 

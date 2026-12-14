@@ -144,9 +144,15 @@ def wait_for_workers(
     expected_models: list[str],
     poll_interval: int,
     max_wait: int,
+    grace_after_partial: int = 90,
 ) -> dict[str, str]:
-    """Poll R2 (or Issue fallback) until all expected workers publish their tunnel URLs."""
+    """Poll R2 (or Issue fallback) until all expected workers publish their tunnel URLs.
+
+    Once at least one worker is discovered, applies `grace_after_partial` seconds so a
+    single slow/failed node never blocks the entire Hub indefinitely.
+    """
     deadline = time.monotonic() + max_wait
+    partial_deadline: float | None = None
     expected_set = set(expected_models)
     discovered: dict[str, str] = {}
 
@@ -167,6 +173,21 @@ def wait_for_workers(
         )
         if not missing:
             return discovered
+
+        if discovered and grace_after_partial > 0:
+            if partial_deadline is None:
+                partial_deadline = time.monotonic() + grace_after_partial
+                print(
+                    f"[poll:{source}] Primer nodo listo; esperando máximo {grace_after_partial}s por nodos restantes: {missing}",
+                    flush=True,
+                )
+            elif time.monotonic() >= partial_deadline:
+                print(
+                    f"[poll:{source}] Ventana de gracia cumplida ({grace_after_partial}s). Continuando con {len(discovered)}/{len(expected_set)} nodos.",
+                    flush=True,
+                )
+                return discovered
+
         time.sleep(poll_interval)
 
     print(
@@ -311,7 +332,8 @@ def main() -> int:
     parser.add_argument("--api-key", default=os.environ.get("CLUSTER_API_KEY", ""))
     parser.add_argument("--litellm-port", type=int, default=int(os.environ.get("LITELLM_PORT", "8000")))
     parser.add_argument("--poll-interval", type=int, default=10)
-    parser.add_argument("--max-wait", type=int, default=1500)
+    parser.add_argument("--max-wait", type=int, default=420)
+    parser.add_argument("--grace-after-partial", type=int, default=90)
     parser.add_argument("--output", default="cluster_endpoints.json")
     parser.add_argument("--quiet-urls", action="store_true", help="No imprimir URLs reales en stdout")
     args = parser.parse_args()
@@ -344,6 +366,7 @@ def main() -> int:
         expected_models=expected_models,
         poll_interval=args.poll_interval,
         max_wait=args.max_wait,
+        grace_after_partial=args.grace_after_partial,
     )
 
     if not discovered:
