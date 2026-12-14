@@ -393,21 +393,8 @@ def main() -> int:
         print("ERROR: Ninguno de los endpoints descubiertos respondió 200 OK en /v1/models.", file=sys.stderr)
         return 1
 
-    direct_connections = [
-        {"name": n["modelo"], "base_url": n["url"], "api_key": args.api_key}
-        for n in online_nodes
-    ]
-    registered, reg_mode = try_register_in_unsloth(args.unsloth_url, direct_connections, auth_token=args.api_key)
-
     litellm_proxy_url = start_litellm_proxy(online_nodes, args.api_key, args.litellm_port)
-    if not registered and litellm_proxy_url:
-        registered_proxy, proxy_mode = try_register_in_unsloth(
-            args.unsloth_url,
-            [{"name": "Unsloth-Cluster-LiteLLM", "base_url": litellm_proxy_url, "api_key": args.api_key}],
-            auth_token=args.api_key,
-        )
-        if registered_proxy:
-            reg_mode = f"litellm-registered ({proxy_mode})"
+    reg_mode = "litellm-local-proxy (Settings -> Connections)" if litellm_proxy_url else "manual-endpoints"
 
     summary = {
         "source": args.source,
