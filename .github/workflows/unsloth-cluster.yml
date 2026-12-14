@@ -356,6 +356,8 @@ jobs:
           conf = f"""server {{
               listen 127.0.0.1:8889;
               server_name _;
+              absolute_redirect off;
+              port_in_redirect off;
 
               location = /gate {{
                   if ($arg_key != "{key}") {{
@@ -426,8 +428,8 @@ jobs:
             --unsloth-url "http://127.0.0.1:8888" \
             --api-key "$CLUSTER_API_KEY" \
             --litellm-port 8000 \
-            --max-wait 420 \
-            --grace-after-partial 90 \
+            --max-wait 480 \
+            --grace-after-partial 210 \
             --quiet-urls \
             --output "cluster_endpoints.json"
 
@@ -467,6 +469,24 @@ jobs:
 
           # Enmascarar URL en logs y nunca imprimirla en $GITHUB_STEP_SUMMARY
           echo "::add-mask::${STUDIO_PUBLIC_URL}"
+
+          # Prueba END-TO-END real a través de trycloudflare.com (siguiendo redirects -L)
+          E2E_OK=0
+          for _ in $(seq 1 12); do
+            E2E_LOCKED=$(curl -s --max-time 15 -o /dev/null -w "%{http_code}" "${STUDIO_PUBLIC_URL}/" || true)
+            E2E_OPEN=$(curl -sL --max-time 20 -c /tmp/e2e.cookies -b /tmp/e2e.cookies -o /dev/null -w "%{http_code}" "${STUDIO_PUBLIC_URL}/gate?key=${CLUSTER_UI_PASS}" || true)
+            rm -f /tmp/e2e.cookies
+            echo "E2E trycloudflare self-test: locked=${E2E_LOCKED} open=${E2E_OPEN}"
+            if [[ "$E2E_LOCKED" == "403" && "$E2E_OPEN" == "200" ]]; then
+              E2E_OK=1
+              break
+            fi
+            sleep 4
+          done
+          if [[ "$E2E_OK" != "1" ]]; then
+            echo "ERROR: Falló la prueba end-to-end a través del túnel trycloudflare.com"
+            exit 1
+          fi
 
           STUDIO_PUBLIC_URL="$STUDIO_PUBLIC_URL" python3 - <<'PY'
           import html, json, os, urllib.parse, urllib.request
