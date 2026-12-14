@@ -286,6 +286,32 @@ def upload_directory(directory: Path, prefix: str,
     return uploaded
 
 
+def download_directory(prefix: str, dest: Path,
+                       client: "r2_storage.R2Client | None" = None,
+                       env_file: Path | None = None) -> list[Path]:
+    """Download every object under ``prefix`` into ``dest`` preserving relative paths."""
+    client = client or r2_storage.R2Client.from_env(env_file)
+    dest = Path(dest).resolve()
+    dest.mkdir(parents=True, exist_ok=True)
+    base = prefix.rstrip("/") + "/"
+    objects = client.list_objects(base)
+    written: list[Path] = []
+    for obj in objects:
+        key = str(obj.get("key") or "")
+        if not key.startswith(base):
+            continue
+        rel = key[len(base):]
+        if not rel or rel.endswith("/") or ".." in Path(rel).parts:
+            continue
+        target = (dest / rel).resolve()
+        if not str(target).startswith(str(dest) + os.sep):
+            raise CiJobError(f"unsafe key path: {rel}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        client.get_file(key, target)
+        written.append(target)
+    return written
+
+
 # --------------------------------------------------------------------------- #
 # CLI
 # --------------------------------------------------------------------------- #
@@ -313,6 +339,10 @@ def build_parser() -> argparse.ArgumentParser:
     upload = sub.add_parser("upload-dir", help="upload a directory to R2")
     upload.add_argument("--dir", type=Path, required=True)
     upload.add_argument("--prefix", required=True)
+
+    download_dir = sub.add_parser("download-dir", help="download a prefix from R2 into a directory")
+    download_dir.add_argument("--prefix", required=True)
+    download_dir.add_argument("--dest", type=Path, required=True)
 
     download = sub.add_parser("download-segments", help="fetch scene segments")
     download.add_argument("--job-id", required=True)
@@ -352,6 +382,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "upload-dir":
         uploaded = upload_directory(args.dir, args.prefix, env_file=args.env_file)
         print(f"UPLOAD {len(uploaded)} files")
+        return 0
+
+    if args.command == "download-dir":
+        written = download_directory(args.prefix, args.dest, env_file=args.env_file)
+        print(f"DOWNLOAD {len(written)} files")
         return 0
 
     if args.command == "download-segments":

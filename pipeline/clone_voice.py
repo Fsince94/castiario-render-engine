@@ -68,7 +68,7 @@ TARGET_BITRATE = "192k"
 DEFAULT_PAUSE_MS = 260
 S2_VOICE_PROFILE_ID = "castiario-ref"
 S2_SERVER_STARTUP_TIMEOUT_S = 180.0
-S2_LINE_HTTP_TIMEOUT_S = 600.0
+S2_LINE_HTTP_TIMEOUT_S = 1800.0
 
 
 class VoiceCloneError(RuntimeError):
@@ -695,12 +695,362 @@ def synthesize_dialogue(
     return qa_report
 
 
+def _load_dialogue_entries(voice_dir: Path) -> tuple[str, list[dict[str, Any]]]:
+    dialogue_path = voice_dir / "dialogue.json"
+    if not dialogue_path.is_file():
+        raise VoiceCloneError("dialogue.json not found in voice bundle")
+    dialogue = json.loads(dialogue_path.read_text(encoding="utf-8"))
+    lines_in = dialogue.get("lines") or []
+    if not lines_in:
+        raise VoiceCloneError("dialogue.json contains zero lines")
+    module_name = str(dialogue.get("module") or "voice-job")
+    normalized: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for idx, entry in enumerate(lines_in):
+        line_id = str(entry.get("id") or f"L{idx + 1:02d}").strip()
+        if line_id in seen_ids:
+            raise VoiceCloneError(f"duplicate line id in dialogue.json: {line_id}")
+        seen_ids.add(line_id)
+        text = str(entry.get("text") or "").strip()
+        if not text:
+            raise VoiceCloneError(f"line {line_id} has empty text")
+        normalized.append({
+            "id": line_id,
+            "scene": str(entry.get("scene") or f"scene-{idx + 1:02d}"),
+            "text": text,
+            "pause_ms": int(entry.get("pause_ms", DEFAULT_PAUSE_MS)),
+        })
+    return module_name, normalized
+
+
+def plan_voice_shards(voice_dir: Path, max_shards: int = 16) -> dict[str, Any]:
+    """Partition dialogue.json lines into up to ``max_shards`` character-balanced parallel shards."""
+    module_name, entries = _load_dialogue_entries(voice_dir)
+    n_shards = min(len(entries), max(1, int(max_shards)))
+    buckets: list[list[tuple[int, str]]] = [[] for _ in range(n_shards)]
+    bucket_chars = [0] * n_shards
+
+    # Longest-processing-time-first greedy bin packing keeps parallel runners balanced.
+    ranked = sorted(
+        [(idx, e["id"], len(e["text"])) for idx, e in enumerate(entries)],
+        key=lambda item: (-item[2], item[0]),
+    )
+    for orig_idx, line_id, char_len in ranked:
+        slot = min(range(n_shards), key=lambda i: (bucket_chars[i], len(buckets[i]), i))
+        buckets[slot].append((orig_idx, line_id))
+        bucket_chars[slot] += char_len
+
+    shards: list[dict[str, str]] = []
+    for s_idx, items in enumerate(buckets):
+        ordered_ids = [lid for _, lid in sorted(items, key=lambda x: x[0])]
+        shards.append({
+            "id": f"S{s_idx:02d}",
+            "lines": ",".join(ordered_ids),
+        })
+    return {
+        "module": module_name,
+        "line_count": len(entries),
+        "shard_count": len(shards),
+        "shards": shards,
+    }
+
+
+def synthesize_shard(
+    *,
+    voice_dir: Path,
+    out_dir: Path,
+    shard_lines: list[str],
+    model_id: str = "",
+    language: str = DEFAULT_LANGUAGE,
+    ci_quiet: bool = False,
+    engine: str = DEFAULT_ENGINE,
+    threads: int = 0,
+    s2_bin: Path | None = None,
+    s2_model: Path | None = None,
+    s2_tokenizer: Path | None = None,
+) -> dict[str, Any]:
+    """Synthesize only the requested line IDs and write normalized MP3 + metadata into ``out_dir``."""
+    resolved_engine, resolved_model = resolve_engine_and_model(engine, model_id)
+    effective_threads = threads if threads > 0 else max(1, os.cpu_count() or 4)
+    _, entries = _load_dialogue_entries(voice_dir)
+    wanted = [lid.strip() for lid in shard_lines if lid.strip()]
+    if not wanted:
+        raise VoiceCloneError("--shard-lines requires at least one line id")
+    by_id = {e["id"]: e for e in entries}
+    missing = [lid for lid in wanted if lid not in by_id]
+    if missing:
+        raise VoiceCloneError(f"unknown line ids in --shard-lines: {', '.join(missing)}")
+    selected = [by_id[lid] for lid in wanted]
+
+    ref_wav = voice_dir / "ref.wav"
+    ref_txt_path = voice_dir / "ref.txt"
+    if not ref_wav.is_file():
+        raise VoiceCloneError("ref.wav not found in voice bundle")
+    if not ref_txt_path.is_file():
+        raise VoiceCloneError("ref.txt not found in voice bundle")
+    ref_text = ref_txt_path.read_text(encoding="utf-8").strip()
+    if not ref_text:
+        raise VoiceCloneError("ref.txt is empty")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    t0 = time.monotonic()
+    synthesized: list[dict[str, Any]] = []
+
+    with tempfile.TemporaryDirectory(prefix="castiario-voice-shard-") as tmp_str:
+        tmp = Path(tmp_str)
+        if resolved_engine == ENGINE_FISH_S2:
+            synth_line, cleanup = _make_fish_s2_synthesizer(
+                s2_bin=s2_bin,
+                s2_model=s2_model,
+                s2_tokenizer=s2_tokenizer,
+                ref_wav=ref_wav,
+                ref_text=ref_text,
+                tmp=tmp,
+                threads=effective_threads,
+                line_count=len(selected),
+                ci_quiet=ci_quiet,
+            )
+            qa_engine = "fish-s2-pro-cpp"
+        else:
+            synth_line, cleanup = _make_qwen_synthesizer(
+                model_id=resolved_model,
+                language=language,
+                ref_wav=ref_wav,
+                ref_text=ref_text,
+                threads=effective_threads,
+                line_count=len(selected),
+            )
+            qa_engine = "qwen3-tts-cpu"
+
+        try:
+            for idx, entry in enumerate(selected):
+                line_id = entry["id"]
+                text = entry["text"]
+                t_line = time.monotonic()
+                raw_wav = tmp / f"{line_id}_raw.wav"
+                clean_wav = tmp / f"{line_id}_clean.wav"
+                mp3_out = out_dir / f"{line_id}.mp3"
+
+                synth_line(idx, line_id, text, raw_wav)
+                dur_s = normalize_line_to_pcm_wav(raw_wav, clean_wav, mp3_out)
+                gen_s = round(time.monotonic() - t_line, 2)
+                if ci_quiet:
+                    print(f"SHARD  {line_id} ({idx + 1}/{len(selected)}) audio={dur_s:.2f}s synth={gen_s:.1f}s")
+                else:
+                    print(f"SHARD  {line_id} audio={dur_s:.2f}s synth={gen_s:.1f}s text={text[:48]}...")
+
+                meta = {
+                    "id": line_id,
+                    "duration_s": round(dur_s, 6),
+                    "synth_s": gen_s,
+                    "engine": qa_engine,
+                    "tts_profile": resolved_engine,
+                    "model_id": resolved_model,
+                }
+                (out_dir / f"{line_id}.meta.json").write_text(
+                    json.dumps(meta, ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+                synthesized.append(meta)
+        finally:
+            cleanup()
+
+    elapsed_s = round(time.monotonic() - t0, 2)
+    print(f"SHARD  PASS  profile={resolved_engine} lines={len(synthesized)} elapsed={elapsed_s:.1f}s")
+    return {
+        "verdict": "PASS",
+        "engine": qa_engine,
+        "tts_profile": resolved_engine,
+        "model_id": resolved_model,
+        "lines": synthesized,
+        "elapsed_s": elapsed_s,
+    }
+
+
+def assemble_dialogue(
+    *,
+    voice_dir: Path,
+    shards_dir: Path,
+    out_dir: Path,
+    model_id: str = "",
+    language: str = DEFAULT_LANGUAGE,
+    engine: str = DEFAULT_ENGINE,
+    threads: int = 4,
+) -> dict[str, Any]:
+    """Assemble pre-synthesized shard MP3s into master voiceover.mp3 + exact timeline.json + qa-report.json."""
+    resolved_engine, resolved_model = resolve_engine_and_model(engine, model_id)
+    module_name, entries = _load_dialogue_entries(voice_dir)
+    if not shards_dir.is_dir():
+        raise VoiceCloneError("shards directory not found")
+
+    missing = [e["id"] for e in entries if not (shards_dir / f"{e['id']}.mp3").is_file()]
+    if missing:
+        raise VoiceCloneError(f"missing synthesized shard clips: {', '.join(missing)}")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    lines_out_dir = out_dir / "lines"
+    lines_out_dir.mkdir(parents=True, exist_ok=True)
+
+    t0 = time.monotonic()
+    timeline_lines: list[dict[str, Any]] = []
+    scene_bounds: dict[str, dict[str, Any]] = {}
+    concat_parts: list[Path] = []
+    cursor_s = 0.0
+    total_synth_s = 0.0
+
+    with tempfile.TemporaryDirectory(prefix="castiario-voice-assemble-") as tmp_str:
+        tmp = Path(tmp_str)
+        for idx, entry in enumerate(entries):
+            line_id = entry["id"]
+            scene = entry["scene"]
+            text = entry["text"]
+            pause_ms = entry["pause_ms"]
+            src_mp3 = shards_dir / f"{line_id}.mp3"
+            dst_mp3 = lines_out_dir / f"{line_id}.mp3"
+            if src_mp3.resolve() != dst_mp3.resolve():
+                dst_mp3.write_bytes(src_mp3.read_bytes())
+
+            meta_path = shards_dir / f"{line_id}.meta.json"
+            if meta_path.is_file():
+                try:
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    total_synth_s += float(meta.get("synth_s") or 0.0)
+                except (ValueError, OSError):
+                    pass
+
+            pcm_wav = tmp / f"{line_id}.wav"
+            run_ffmpeg([
+                "-i", str(dst_mp3),
+                "-ar", str(TARGET_SR),
+                "-ac", str(TARGET_CHANNELS),
+                "-c:a", "pcm_s16le",
+                str(pcm_wav),
+            ])
+            dur_s = probe_duration_s(pcm_wav)
+            start_s = round(cursor_s, 6)
+            end_s = round(cursor_s + dur_s, 6)
+            timeline_lines.append({
+                "id": line_id,
+                "scene": scene,
+                "start_s": start_s,
+                "end_s": end_s,
+                "duration_s": round(dur_s, 6),
+                "pause_ms": pause_ms,
+                "text": text,
+            })
+            if scene not in scene_bounds:
+                scene_bounds[scene] = {"scene": scene, "start_s": start_s, "end_s": end_s, "line_ids": [line_id]}
+            else:
+                scene_bounds[scene]["end_s"] = end_s
+                scene_bounds[scene]["line_ids"].append(line_id)
+
+            concat_parts.append(pcm_wav)
+            cursor_s = end_s
+            if idx < len(entries) - 1 and pause_ms > 0:
+                sil_wav = tmp / f"{line_id}_pause.wav"
+                make_silence_wav(pause_ms, sil_wav)
+                concat_parts.append(sil_wav)
+                cursor_s = round(cursor_s + (pause_ms / 1000.0), 6)
+
+        concat_list = tmp / "concat.txt"
+        concat_list.write_text(
+            "\n".join(f"file '{p.as_posix()}'" for p in concat_parts) + "\n",
+            encoding="utf-8",
+        )
+        master_wav = tmp / "voiceover_master.wav"
+        run_ffmpeg([
+            "-f", "concat",
+            "-safe", "0",
+            "-i", str(concat_list),
+            "-ar", str(TARGET_SR),
+            "-ac", str(TARGET_CHANNELS),
+            "-c:a", "pcm_s16le",
+            str(master_wav),
+        ])
+        voiceover_mp3 = out_dir / "voiceover.mp3"
+        run_ffmpeg([
+            "-i", str(master_wav),
+            "-ar", str(TARGET_SR),
+            "-ac", str(TARGET_CHANNELS),
+            "-c:a", "libmp3lame",
+            "-b:a", TARGET_BITRATE,
+            str(voiceover_mp3),
+        ])
+
+    total_duration_s = round(probe_duration_s(voiceover_mp3), 6)
+    layout_duration_s = round(cursor_s, 6)
+    elapsed_s = round(time.monotonic() - t0, 2)
+    scenes_out = [
+        {
+            "scene": item["scene"],
+            "start_s": item["start_s"],
+            "end_s": item["end_s"],
+            "duration_s": round(item["end_s"] - item["start_s"], 6),
+            "line_ids": item["line_ids"],
+        }
+        for item in scene_bounds.values()
+    ]
+
+    timeline = {
+        "module": module_name,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "voice_id": "cloned-reference",
+        "tts_profile": resolved_engine,
+        "model_id": resolved_model,
+        "audio": {
+            "voiceover": "assets/audio/voiceover.mp3",
+            "sample_rate": TARGET_SR,
+            "channels": TARGET_CHANNELS,
+            "bitrate": TARGET_BITRATE,
+        },
+        "total_duration_s": total_duration_s,
+        "layout_duration_s": layout_duration_s,
+        "measurement": {
+            "total_duration_source": "ffprobe format duration of voiceover.mp3",
+            "line_positions_source": "sample-exact concat of 48 kHz PCM",
+            "mp3_padding_s": round(total_duration_s - layout_duration_s, 6),
+        },
+        "scenes": scenes_out,
+        "lines": timeline_lines,
+    }
+    (out_dir / "timeline.json").write_text(
+        json.dumps(timeline, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    qa_engine = "fish-s2-pro-cpp" if resolved_engine == ENGINE_FISH_S2 else "qwen3-tts-cpu"
+    qa_report = {
+        "verdict": "PASS",
+        "mode": "parallel-matrix",
+        "engine": qa_engine,
+        "tts_profile": resolved_engine,
+        "model_id": resolved_model,
+        "language": language,
+        "threads": threads,
+        "lines": len(timeline_lines),
+        "total_duration_s": total_duration_s,
+        "elapsed_s": elapsed_s,
+        "cumulative_synth_s": round(total_synth_s, 2),
+        "voiceover_bytes": voiceover_mp3.stat().st_size,
+    }
+    (out_dir / "qa-report.json").write_text(
+        json.dumps(qa_report, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    print(
+        f"VOICE  PASS  mode=parallel-matrix profile={resolved_engine} lines={len(timeline_lines)} "
+        f"duration={total_duration_s:.2f}s assemble={elapsed_s:.1f}s "
+        f"size={voiceover_mp3.stat().st_size / 1024:.0f} KB"
+    )
+    return qa_report
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Clone voice over dialogue.json using Qwen3-TTS (0.6B/1.7B) or Fish Audio S2 Pro (s2.cpp) on CPU."
     )
     p.add_argument("--voice-dir", type=Path, required=True)
-    p.add_argument("--out-dir", type=Path, required=True)
+    p.add_argument("--out-dir", type=Path, default=None)
     p.add_argument("--engine", choices=VALID_ENGINES, default=DEFAULT_ENGINE)
     p.add_argument("--model-id", default="")
     p.add_argument("--language", default=DEFAULT_LANGUAGE)
@@ -708,6 +1058,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--s2-bin", type=Path, default=None)
     p.add_argument("--s2-model", type=Path, default=None)
     p.add_argument("--s2-tokenizer", type=Path, default=None)
+    p.add_argument("--plan-shards", action="store_true", help="output balanced shard matrix JSON and exit")
+    p.add_argument("--max-shards", type=int, default=16, help="max parallel matrix shards (default: 16)")
+    p.add_argument("--output-file", type=Path, default=None, help="optional GITHUB_OUTPUT file for --plan-shards")
+    p.add_argument("--shard-lines", default="", help="comma-separated line IDs to synthesize in shard mode")
+    p.add_argument("--assemble-only", action="store_true", help="assemble pre-synthesized shards into voiceover.mp3")
+    p.add_argument("--shards-dir", type=Path, default=None, help="directory containing shard <line_id>.mp3 clips")
     p.add_argument("--ci-quiet", action="store_true")
     p.add_argument("--send-telegram", action="store_true")
     p.add_argument("--job-id", default="")
@@ -716,18 +1072,67 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    report = synthesize_dialogue(
-        voice_dir=args.voice_dir.expanduser().resolve(),
-        out_dir=args.out_dir.expanduser().resolve(),
-        model_id=args.model_id,
-        language=args.language,
-        ci_quiet=args.ci_quiet,
-        engine=args.engine,
-        threads=args.threads,
-        s2_bin=args.s2_bin.expanduser().resolve() if args.s2_bin else None,
-        s2_model=args.s2_model.expanduser().resolve() if args.s2_model else None,
-        s2_tokenizer=args.s2_tokenizer.expanduser().resolve() if args.s2_tokenizer else None,
-    )
+    voice_dir = args.voice_dir.expanduser().resolve()
+
+    if args.plan_shards:
+        plan = plan_voice_shards(voice_dir, max_shards=args.max_shards)
+        out_path = args.output_file or (
+            Path(os.environ["GITHUB_OUTPUT"]) if os.environ.get("GITHUB_OUTPUT") else None
+        )
+        if out_path is not None:
+            with out_path.open("a", encoding="utf-8") as fh:
+                fh.write(f"shards={json.dumps(plan['shards'], separators=(',', ':'))}\n")
+                fh.write(f"shard_count={plan['shard_count']}\n")
+                fh.write(f"line_count={plan['line_count']}\n")
+        print(json.dumps(plan, ensure_ascii=False))
+        return 0
+
+    if args.out_dir is None:
+        raise VoiceCloneError("--out-dir is required unless --plan-shards is set")
+    out_dir = args.out_dir.expanduser().resolve()
+
+    if args.shard_lines:
+        synthesize_shard(
+            voice_dir=voice_dir,
+            out_dir=out_dir,
+            shard_lines=[x.strip() for x in args.shard_lines.split(",") if x.strip()],
+            model_id=args.model_id,
+            language=args.language,
+            ci_quiet=args.ci_quiet,
+            engine=args.engine,
+            threads=args.threads,
+            s2_bin=args.s2_bin.expanduser().resolve() if args.s2_bin else None,
+            s2_model=args.s2_model.expanduser().resolve() if args.s2_model else None,
+            s2_tokenizer=args.s2_tokenizer.expanduser().resolve() if args.s2_tokenizer else None,
+        )
+        return 0
+
+    if args.assemble_only:
+        if args.shards_dir is None:
+            raise VoiceCloneError("--shards-dir is required with --assemble-only")
+        report = assemble_dialogue(
+            voice_dir=voice_dir,
+            shards_dir=args.shards_dir.expanduser().resolve(),
+            out_dir=out_dir,
+            model_id=args.model_id,
+            language=args.language,
+            engine=args.engine,
+            threads=args.threads or 4,
+        )
+    else:
+        report = synthesize_dialogue(
+            voice_dir=voice_dir,
+            out_dir=out_dir,
+            model_id=args.model_id,
+            language=args.language,
+            ci_quiet=args.ci_quiet,
+            engine=args.engine,
+            threads=args.threads,
+            s2_bin=args.s2_bin.expanduser().resolve() if args.s2_bin else None,
+            s2_model=args.s2_model.expanduser().resolve() if args.s2_model else None,
+            s2_tokenizer=args.s2_tokenizer.expanduser().resolve() if args.s2_tokenizer else None,
+        )
+
     if args.send_telegram:
         bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
         chat_id = os.environ.get("TELEGRAM_ADMIN_ID", "").strip()
@@ -739,7 +1144,7 @@ def main(argv: list[str] | None = None) -> int:
             f"Tiempo CI: {report['elapsed_s']:.0f}s"
         )
         send_telegram_audio(
-            audio_path=args.out_dir / "voiceover.mp3",
+            audio_path=out_dir / "voiceover.mp3",
             title=args.job_id or "voiceover",
             caption=caption,
             bot_token=bot_token,

@@ -1369,8 +1369,12 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("s2-pro-q4_k_m.gguf", text)
         self.assertIn("s2-cpp-bin-", text)
         self.assertIn("s2-pro-gguf-", text)
-        self.assertIn("steps.profile.outputs.backend == 'qwen3'", text)
-        self.assertIn("steps.profile.outputs.backend == 'fish-s2-pro'", text)
+        self.assertIn("needs.plan.outputs.backend == 'qwen3'", text)
+        self.assertIn("needs.plan.outputs.backend == 'fish-s2-pro'", text)
+        self.assertIn("fromJson(needs.plan.outputs.shards)", text)
+        self.assertIn("max-parallel: 16", text)
+        self.assertIn("fail-fast: false", text)
+        self.assertIn("download-dir", text)
         self.assertIn("--threads 4", text)
         self.assertIn("upload-dir", text)
         self.assertNotIn("actions/upload-artifact", text)
@@ -1384,7 +1388,10 @@ class WorkflowTests(unittest.TestCase):
                 ["qwen3-0.6b", "qwen3-1.7b", "fish-s2-pro"],
             )
             self.assertEqual(inputs["tts_engine"]["default"], "qwen3-0.6b")
-            self.assertEqual(set(data["jobs"]), {"clone-voice"})
+            self.assertEqual(set(data["jobs"]), {"plan", "synth-shard", "assemble"})
+            self.assertEqual(
+                data["jobs"]["synth-shard"]["strategy"]["max-parallel"], 16
+            )
 
     def test_secrets_are_never_written_to_the_console(self) -> None:
         for path in list(WORKFLOWS.glob("*.yml")) + list(PIPELINE.glob("*.py")):
@@ -1554,6 +1561,114 @@ else:
         self.assertEqual(timeline["tts_profile"], "fish-s2-pro")
         self.assertEqual(len(timeline["lines"]), 2)
         self.assertEqual(server_hits_log.read_text(encoding="utf-8").splitlines(), ["HIT"])
+
+    def test_plan_voice_shards_balances_load_and_respects_cap(self) -> None:
+        voice_dir = self.tmp / "voice-plan"
+        voice_dir.mkdir()
+        lines = [
+            {"id": f"L{i:02d}", "scene": f"s{(i - 1) // 5 + 1}", "text": "x" * (40 + (i % 7) * 30)}
+            for i in range(1, 31)
+        ]
+        (voice_dir / "dialogue.json").write_text(
+            json.dumps({"module": "big-mod", "lines": lines}),
+            encoding="utf-8",
+        )
+        plan = clone_voice.plan_voice_shards(voice_dir, max_shards=16)
+        self.assertEqual(plan["line_count"], 30)
+        self.assertEqual(plan["shard_count"], 16)
+        covered = [lid for s in plan["shards"] for lid in s["lines"].split(",")]
+        self.assertEqual(sorted(covered), sorted(f"L{i:02d}" for i in range(1, 31)))
+
+        # 5 lines fit 1-per-shard
+        (voice_dir / "dialogue.json").write_text(
+            json.dumps({"module": "reel-5", "lines": lines[:5]}),
+            encoding="utf-8",
+        )
+        small = clone_voice.plan_voice_shards(voice_dir, max_shards=16)
+        self.assertEqual(small["shard_count"], 5)
+
+    def test_ci_job_download_directory_round_trip(self) -> None:
+        client = FakeR2Client([
+            "render-jobs/j1/shards/L01.mp3",
+            "render-jobs/j1/shards/L01.meta.json",
+            "render-jobs/j1/other/skip.txt",
+        ], payload=b"DATA")
+        dest = self.tmp / "dl"
+        written = ci_job.download_directory("render-jobs/j1/shards", dest, client=client)
+        self.assertEqual(len(written), 2)
+        self.assertTrue((dest / "L01.mp3").is_file())
+        self.assertTrue((dest / "L01.meta.json").is_file())
+        self.assertFalse((dest / "skip.txt").exists())
+
+    @unittest.skipUnless(HAS_FFMPEG, "ffmpeg/ffprobe required for shard assembly test")
+    def test_shard_synthesis_and_parallel_assemble_end_to_end(self) -> None:
+        voice_dir = self.tmp / "voice-matrix"
+        voice_dir.mkdir()
+        (voice_dir / "dialogue.json").write_text(
+            json.dumps({
+                "module": "matrix-demo",
+                "lines": [
+                    {"id": "L01", "scene": "s01", "text": "Linea uno en paralelo.", "pause_ms": 150},
+                    {"id": "L02", "scene": "s02", "text": "Linea dos en paralelo.", "pause_ms": 0},
+                ],
+            }),
+            encoding="utf-8",
+        )
+        (voice_dir / "ref.wav").write_bytes(b"RIFF0000WAVEfmt ")
+        (voice_dir / "ref.txt").write_text("Muestra limpia.", encoding="utf-8")
+
+        fake_bin_dir = self.tmp / "s2-matrix-bin"
+        fake_bin_dir.mkdir()
+        fake_model = self.tmp / "s2-pro-q4_k_m.gguf"
+        fake_model.write_bytes(b"GGUF")
+        fake_tok = fake_bin_dir / "tokenizer.json"
+        fake_tok.write_text("{}", encoding="utf-8")
+        fake_s2 = fake_bin_dir / "s2"
+        fake_s2.write_text(
+            f"""#!{sys.executable}
+import io, math, pathlib, struct, sys, wave
+args = sys.argv[1:]
+out_path = pathlib.Path(args[args.index("--output") + 1])
+buf = io.BytesIO()
+sr = 24000
+with wave.open(buf, "wb") as w:
+    w.setnchannels(1); w.setsampwidth(2); w.setframerate(sr)
+    w.writeframes(b"".join(struct.pack("<h", int(11000 * math.sin(2*math.pi*440*i/sr))) for i in range(int(sr*0.5))))
+out_path.write_bytes(buf.getvalue())
+""",
+            encoding="utf-8",
+        )
+        fake_s2.chmod(0o755)
+
+        shards_dir = self.tmp / "shards"
+        for lid in ("L01", "L02"):
+            clone_voice.synthesize_shard(
+                voice_dir=voice_dir,
+                out_dir=shards_dir,
+                shard_lines=[lid],
+                engine="fish-s2-pro",
+                threads=4,
+                s2_bin=fake_s2,
+                s2_model=fake_model,
+                s2_tokenizer=fake_tok,
+                ci_quiet=True,
+            )
+
+        out_dir = self.tmp / "assembled"
+        report = clone_voice.assemble_dialogue(
+            voice_dir=voice_dir,
+            shards_dir=shards_dir,
+            out_dir=out_dir,
+            engine="fish-s2-pro",
+            threads=4,
+        )
+        self.assertEqual(report["verdict"], "PASS")
+        self.assertEqual(report["mode"], "parallel-matrix")
+        self.assertEqual(report["lines"], 2)
+        self.assertTrue((out_dir / "voiceover.mp3").is_file())
+        tl = json.loads((out_dir / "timeline.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(tl["scenes"]), 2)
+        self.assertEqual(tl["scenes"][0]["scene"], "s01")
 
 
 if __name__ == "__main__":

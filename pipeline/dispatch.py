@@ -830,6 +830,7 @@ def command_voice(args: argparse.Namespace) -> int:
             "tts_engine": tts_engine,
             "model_id": model_id,
             "language": args.language,
+            "max_shards": str(max(1, min(20, int(getattr(args, "max_shards", 16))))),
             "send_telegram": "false" if args.no_telegram else "true",
         },
         token=token,
@@ -1016,6 +1017,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="optional model ID override (auto-resolved from --engine when empty)",
     )
     voice.add_argument("--language", default="Spanish")
+    voice.add_argument("--max-shards", type=int, default=16, help="max parallel matrix runners (1-20, default: 16)")
     voice.add_argument("--job-id", default="", help="explicit job ID (default: generated)")
     voice.add_argument("--pack-only", default="", help="write the bundle and stop")
     voice.add_argument("--dry-run", action="store_true", help="plan only, no network")

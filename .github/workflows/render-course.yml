@@ -116,6 +116,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
+      max-parallel: 16
       matrix:
         scene: ${{ fromJson(needs.plan.outputs.scenes) }}
     steps:

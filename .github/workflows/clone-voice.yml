@@ -1,14 +1,13 @@
-name: Clone voice (Multi-Engine TTS)
+name: Clone voice (Multi-Engine Parallel Matrix)
 
 # Synthesizes a multi-line Spanish voiceover with zero-shot voice cloning on
-# standard GitHub Actions CPU runners ($0/month). Supports three selectable
-# engines via workflow_dispatch:
-#   - qwen3-0.6b  : Qwen/Qwen3-TTS-12Hz-0.6B-Base (Apache 2.0, CPU PyTorch)
-#   - qwen3-1.7b  : Qwen/Qwen3-TTS-12Hz-1.7B-Base (Apache 2.0, CPU PyTorch)
-#   - fish-s2-pro : Fish Audio S2 Pro via native C++ s2.cpp + Q4_K_M GGUF
-#                   (Fish Audio Research License — non-commercial)
-# Private dialogue scripts and reference voice audio travel only through
-# Cloudflare R2 under render-jobs/<job_id>/. No GitHub Artifacts are produced.
+# standard GitHub Actions CPU runners ($0/month) using a 3-job Fan-Out / Fan-In
+# matrix (up to 16 parallel 4-vCPU runners inside GitHub Free's 20-runner cap):
+#   1. plan        : resolves TTS profile & splits dialogue.json into balanced shards
+#   2. synth-shard : synthesizes shards in parallel (qwen3-0.6b | qwen3-1.7b | fish-s2-pro)
+#   3. assemble    : sample-exact 48 kHz PCM concat -> voiceover.mp3 + timeline.json + Telegram
+# Private payloads travel strictly through Cloudflare R2 under render-jobs/<job_id>/.
+# No GitHub Artifacts are produced.
 
 on:
   workflow_dispatch:
@@ -44,6 +43,11 @@ on:
         required: false
         default: Spanish
         type: string
+      max_shards:
+        description: Max parallel matrix runners (1-20; default 16 inside GitHub Free 20-runner cap)
+        required: false
+        default: "16"
+        type: string
       send_telegram:
         description: Send the synthesized voiceover MP3 preview to Telegram
         required: false
@@ -71,10 +75,16 @@ env:
   S2_CACHE_DIR: /home/runner/.cache/s2-cpp
 
 jobs:
-  clone-voice:
-    name: Clone voice (${{ inputs.tts_engine || 'qwen3-0.6b' }} CPU)
+  plan:
+    name: Plan voice shards (${{ inputs.tts_engine || 'qwen3-0.6b' }})
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 10
+    outputs:
+      profile: ${{ steps.profile.outputs.profile }}
+      backend: ${{ steps.profile.outputs.backend }}
+      model_id: ${{ steps.profile.outputs.model_id }}
+      shards: ${{ steps.plan.outputs.shards }}
+      shard_count: ${{ steps.plan.outputs.shard_count }}
     steps:
       - name: Check out engine
         uses: actions/checkout@v4
@@ -120,6 +130,58 @@ jobs:
           } >> "${GITHUB_OUTPUT}"
           echo "PROFILE engine=${ENGINE} backend=${BACKEND} model=${MODEL}"
 
+      - name: Ensure zstd
+        run: |
+          if ! command -v zstd >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq zstd
+          fi
+
+      - name: Download and unpack input bundle
+        run: |
+          mkdir -p /tmp/render-work
+          python3 pipeline/r2_storage.py get \
+            --key "render-jobs/${{ inputs.job_id }}/input.${{ inputs.archive_ext }}" \
+            --dest "/tmp/render-work/input.${{ inputs.archive_ext }}"
+          python3 pipeline/ci_job.py unpack \
+            --archive "/tmp/render-work/input.${{ inputs.archive_ext }}" \
+            --dest /tmp/render-work
+
+      - name: Plan balanced line shards
+        id: plan
+        run: |
+          MAX_SHARDS="${{ inputs.max_shards }}"
+          if [ -z "${MAX_SHARDS}" ] || [ "${MAX_SHARDS}" -gt 20 ] 2>/dev/null; then
+            MAX_SHARDS=16
+          fi
+          python3 pipeline/clone_voice.py \
+            --voice-dir /tmp/render-work/voice \
+            --plan-shards \
+            --max-shards "${MAX_SHARDS}"
+
+      - name: Wipe workspace
+        if: always()
+        run: rm -rf /tmp/render-work
+
+  synth-shard:
+    name: Synth ${{ matrix.shard.id }} (${{ needs.plan.outputs.profile }})
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 16
+      matrix:
+        shard: ${{ fromJson(needs.plan.outputs.shards) }}
+    steps:
+      - name: Check out engine
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Install system packages
         run: |
           sudo apt-get update -qq
@@ -127,7 +189,7 @@ jobs:
 
       # --- Qwen3-TTS CPU runtime (0.6B / 1.7B) ---
       - name: Cache pip packages
-        if: steps.profile.outputs.backend == 'qwen3'
+        if: needs.plan.outputs.backend == 'qwen3'
         uses: actions/cache@v4
         with:
           path: ~/.cache/pip
@@ -136,16 +198,16 @@ jobs:
             qwen3-tts-pip-py312-
 
       - name: Cache Hugging Face weights
-        if: steps.profile.outputs.backend == 'qwen3'
+        if: needs.plan.outputs.backend == 'qwen3'
         uses: actions/cache@v4
         with:
           path: /home/runner/.cache/huggingface
-          key: qwen3-tts-hf-${{ steps.profile.outputs.model_id }}-v1
+          key: qwen3-tts-hf-${{ needs.plan.outputs.model_id }}-v1
           restore-keys: |
             qwen3-tts-hf-
 
       - name: Install Qwen3-TTS CPU runtime
-        if: steps.profile.outputs.backend == 'qwen3'
+        if: needs.plan.outputs.backend == 'qwen3'
         run: |
           python3 -m pip install --upgrade pip -q
           python3 -m pip install -q --index-url https://download.pytorch.org/whl/cpu torch torchaudio
@@ -154,14 +216,14 @@ jobs:
       # --- Fish Audio S2 Pro native C++ runtime (s2.cpp + Q4_K_M GGUF) ---
       - name: Cache s2.cpp binary
         id: cache-s2-bin
-        if: steps.profile.outputs.backend == 'fish-s2-pro'
+        if: needs.plan.outputs.backend == 'fish-s2-pro'
         uses: actions/cache@v4
         with:
           path: /home/runner/.cache/s2-cpp/bin
           key: s2-cpp-bin-${{ runner.os }}-${{ runner.arch }}-${{ env.S2_CPP_REF }}-avx2-v1
 
       - name: Build s2.cpp (CPU CMake, 4 threads)
-        if: steps.profile.outputs.backend == 'fish-s2-pro' && steps.cache-s2-bin.outputs.cache-hit != 'true'
+        if: needs.plan.outputs.backend == 'fish-s2-pro' && steps.cache-s2-bin.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq cmake build-essential patch
@@ -186,14 +248,14 @@ jobs:
 
       - name: Cache Fish S2 Pro GGUF weights
         id: cache-s2-gguf
-        if: steps.profile.outputs.backend == 'fish-s2-pro'
+        if: needs.plan.outputs.backend == 'fish-s2-pro'
         uses: actions/cache@v4
         with:
           path: /home/runner/.cache/s2-cpp/models
           key: s2-pro-gguf-${{ env.S2_GGUF_FILE }}-v1
 
       - name: Download Fish S2 Pro Q4_K_M GGUF
-        if: steps.profile.outputs.backend == 'fish-s2-pro' && steps.cache-s2-gguf.outputs.cache-hit != 'true'
+        if: needs.plan.outputs.backend == 'fish-s2-pro' && steps.cache-s2-gguf.outputs.cache-hit != 'true'
         run: |
           mkdir -p "${S2_CACHE_DIR}/models"
           DEST="${S2_CACHE_DIR}/models/${S2_GGUF_FILE}"
@@ -205,29 +267,20 @@ jobs:
           fi
           ls -lh "${DEST}"
 
-      - name: Download input bundle
+      - name: Download and unpack input bundle
         run: |
           mkdir -p /tmp/render-work
           python3 pipeline/r2_storage.py get \
             --key "render-jobs/${{ inputs.job_id }}/input.${{ inputs.archive_ext }}" \
             --dest "/tmp/render-work/input.${{ inputs.archive_ext }}"
-
-      - name: Unpack input bundle
-        run: |
           python3 pipeline/ci_job.py unpack \
             --archive "/tmp/render-work/input.${{ inputs.archive_ext }}" \
             --dest /tmp/render-work
 
-      - name: Synthesize cloned voiceover
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_ADMIN_ID: ${{ secrets.TELEGRAM_ADMIN_ID }}
+      - name: Synthesize shard lines
         run: |
           EXTRA_FLAGS=()
-          if [ "${{ inputs.send_telegram }}" = "true" ]; then
-            EXTRA_FLAGS+=("--send-telegram")
-          fi
-          if [ "${{ steps.profile.outputs.backend }}" = "fish-s2-pro" ]; then
+          if [ "${{ needs.plan.outputs.backend }}" = "fish-s2-pro" ]; then
             EXTRA_FLAGS+=(
               "--s2-bin" "${S2_CACHE_DIR}/bin/s2"
               "--s2-model" "${S2_CACHE_DIR}/models/${S2_GGUF_FILE}"
@@ -236,14 +289,81 @@ jobs:
           fi
           python3 pipeline/clone_voice.py \
             --voice-dir /tmp/render-work/voice \
+            --out-dir /tmp/render-work/shard-out \
+            --shard-lines "${{ matrix.shard.lines }}" \
+            --engine "${{ needs.plan.outputs.profile }}" \
+            --model-id "${{ needs.plan.outputs.model_id }}" \
+            --language "${{ inputs.language }}" \
+            --threads 4 \
+            --ci-quiet \
+            "${EXTRA_FLAGS[@]}"
+
+      - name: Upload shard clips to private R2
+        if: always()
+        run: |
+          if [ -d /tmp/render-work/shard-out ]; then
+            python3 pipeline/ci_job.py upload-dir \
+              --dir /tmp/render-work/shard-out \
+              --prefix "render-jobs/${{ inputs.job_id }}/shards"
+          fi
+
+      - name: Wipe workspace
+        if: always()
+        run: rm -rf /tmp/render-work
+
+  assemble:
+    name: Assemble master voiceover
+    needs: [plan, synth-shard]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out engine
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install ffmpeg and zstd
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg zstd
+
+      - name: Download input bundle and shard clips
+        run: |
+          mkdir -p /tmp/render-work/shards
+          python3 pipeline/r2_storage.py get \
+            --key "render-jobs/${{ inputs.job_id }}/input.${{ inputs.archive_ext }}" \
+            --dest "/tmp/render-work/input.${{ inputs.archive_ext }}"
+          python3 pipeline/ci_job.py unpack \
+            --archive "/tmp/render-work/input.${{ inputs.archive_ext }}" \
+            --dest /tmp/render-work
+          python3 pipeline/ci_job.py download-dir \
+            --prefix "render-jobs/${{ inputs.job_id }}/shards" \
+            --dest /tmp/render-work/shards
+
+      - name: Assemble master voiceover and timeline
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_ADMIN_ID: ${{ secrets.TELEGRAM_ADMIN_ID }}
+        run: |
+          SEND_FLAG=""
+          if [ "${{ inputs.send_telegram }}" = "true" ]; then
+            SEND_FLAG="--send-telegram"
+          fi
+          python3 pipeline/clone_voice.py \
+            --voice-dir /tmp/render-work/voice \
+            --shards-dir /tmp/render-work/shards \
             --out-dir /tmp/render-work/out \
-            --engine "${{ steps.profile.outputs.profile }}" \
-            --model-id "${{ steps.profile.outputs.model_id }}" \
+            --assemble-only \
+            --engine "${{ needs.plan.outputs.profile }}" \
+            --model-id "${{ needs.plan.outputs.model_id }}" \
             --language "${{ inputs.language }}" \
             --threads 4 \
             --job-id "${{ inputs.job_id }}" \
             --ci-quiet \
-            "${EXTRA_FLAGS[@]}"
+            $SEND_FLAG
 
       - name: Upload voice outputs to private R2
         if: always()
