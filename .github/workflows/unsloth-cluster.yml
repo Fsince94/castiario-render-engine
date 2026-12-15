@@ -1,11 +1,8 @@
 name: Unsloth Multi-Runner Cluster (Hub & Spoke Privado)
 
 on:
-  schedule:
-    # Maracay (VET = UTC-4): 3 bloques diarios de 3 horas (9 horas/día)
-    - cron: "0 11 * * *"  # 07:00 - 10:00 VET
-    - cron: "0 18 * * *"  # 14:00 - 17:00 VET
-    - cron: "0 22 * * *"  # 18:00 - 21:00 VET
+  # Disparado puntualmente por Cloudflare Worker `unsloth-cluster-scheduler`
+  # en 3 bloques diarios de 3h (Maracay VET = UTC-4: 06:53, 13:53, 17:53).
   workflow_dispatch:
     inputs:
       duracion_minutos:
