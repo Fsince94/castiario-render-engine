@@ -1000,7 +1000,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     voice = sub.add_parser(
         "voice",
-        help="dispatch a zero-shot voice clone job (Qwen3-TTS 0.6B/1.7B, ZONOS3-Mini or Fish Audio S2 Pro)",
+        help="dispatch a zero-shot voice clone job (Qwen3-TTS 0.6B/1.7B, ZONOS3-Mini, Audio8-TTS or Fish Audio S2 Pro)",
     )
     voice.add_argument("dialogue_path", type=Path, help="reel directory or dialogue.json path")
     voice.add_argument("--ref-audio", type=Path, required=True, help="clean 3-10s speaker ref WAV")
@@ -1009,7 +1009,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--engine",
         choices=clone_voice.VALID_ENGINES,
         default=clone_voice.DEFAULT_ENGINE,
-        help="TTS engine profile: qwen3-0.6b, qwen3-1.7b, fish-s2-pro, or zonos3-mini",
+        help="TTS engine profile: qwen3-0.6b, qwen3-1.7b, fish-s2-pro, zonos3-mini, or audio8-realistic-air",
     )
     voice.add_argument(
         "--model-id",
