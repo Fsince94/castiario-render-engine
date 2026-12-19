@@ -1354,7 +1354,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("if: always()", text)
         self.assertIn("rm -rf /tmp/render-work", text)
 
-    def test_voice_workflow_supports_all_three_engines_and_caches(self) -> None:
+    def test_voice_workflow_supports_all_engines_and_caches(self) -> None:
         path = WORKFLOWS / "clone-voice.yml"
         self.assertTrue(path.is_file())
         text = path.read_text(encoding="utf-8")
@@ -1362,6 +1362,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("qwen3-0.6b", text)
         self.assertIn("qwen3-1.7b", text)
         self.assertIn("fish-s2-pro", text)
+        self.assertIn("zonos3-mini", text)
+        self.assertIn("Zyphra/ZONOS3-Mini-hf", text)
         self.assertIn("Qwen/Qwen3-TTS-12Hz-0.6B-Base", text)
         self.assertIn("Qwen/Qwen3-TTS-12Hz-1.7B-Base", text)
         self.assertIn("https://github.com/rodrigomatta/s2.cpp.git", text)
@@ -1371,6 +1373,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("s2-pro-gguf-", text)
         self.assertIn("needs.plan.outputs.backend == 'qwen3'", text)
         self.assertIn("needs.plan.outputs.backend == 'fish-s2-pro'", text)
+        self.assertIn("needs.plan.outputs.backend == 'zonos3'", text)
         self.assertIn("fromJson(needs.plan.outputs.shards)", text)
         self.assertIn("max-parallel: 16", text)
         self.assertIn("fail-fast: false", text)
@@ -1385,7 +1388,7 @@ class WorkflowTests(unittest.TestCase):
             inputs = self.trigger(data)["workflow_dispatch"]["inputs"]
             self.assertEqual(
                 inputs["tts_engine"]["options"],
-                ["qwen3-0.6b", "qwen3-1.7b", "fish-s2-pro"],
+                ["qwen3-0.6b", "qwen3-1.7b", "fish-s2-pro", "zonos3-mini"],
             )
             self.assertEqual(inputs["tts_engine"]["default"], "qwen3-0.6b")
             self.assertEqual(set(data["jobs"]), {"plan", "synth-shard", "assemble"})
@@ -1414,6 +1417,10 @@ class VoiceCloneTests(TempDirTestCase):
             clone_voice.resolve_engine_and_model("fish-s2-pro", ""),
             ("fish-s2-pro", "rodrigomt/s2-pro-gguf/s2-pro-q4_k_m.gguf"),
         )
+        self.assertEqual(
+            clone_voice.resolve_engine_and_model("zonos3-mini", ""),
+            ("zonos3-mini", "Zyphra/ZONOS3-Mini-hf"),
+        )
         # Legacy caller passing only --model-id with 1.7B keeps working.
         self.assertEqual(
             clone_voice.resolve_engine_and_model("qwen3-0.6b", "Qwen/Qwen3-TTS-12Hz-1.7B-Base"),
@@ -1439,6 +1446,7 @@ class VoiceCloneTests(TempDirTestCase):
             ("qwen3-0.6b", "Qwen/Qwen3-TTS-12Hz-0.6B-Base", False),
             ("qwen3-1.7b", "Qwen/Qwen3-TTS-12Hz-1.7B-Base", False),
             ("fish-s2-pro", "rodrigomt/s2-pro-gguf/s2-pro-q4_k_m.gguf", True),
+            ("zonos3-mini", "Zyphra/ZONOS3-Mini-hf", False),
         ]
         for engine, expected_model, expect_research_note in cases:
             buf = io.StringIO()
@@ -1456,6 +1464,14 @@ class VoiceCloneTests(TempDirTestCase):
             self.assertIn(f"model       {expected_model}", out)
             if expect_research_note:
                 self.assertIn("Fish Audio Research License", out)
+
+    def test_zonos3_language_code_maps_spanish_names_and_locales(self) -> None:
+        self.assertEqual(clone_voice.zonos3_language_code("Spanish"), "es")
+        self.assertEqual(clone_voice.zonos3_language_code("es-MX"), "es")
+        self.assertEqual(clone_voice.zonos3_language_code("es_ES"), "es")
+        self.assertEqual(clone_voice.zonos3_language_code("English"), "en_us")
+        self.assertEqual(clone_voice.zonos3_language_code("Portuguese"), "pt_br")
+        self.assertEqual(clone_voice.zonos3_language_code("en_us"), "en_us")
 
     @unittest.skipUnless(HAS_FFMPEG, "ffmpeg/ffprobe required for audio normalization test")
     def test_fish_s2_backend_synthesizes_multiline_with_cli_save_voice_and_warm_server(self) -> None:

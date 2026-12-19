@@ -4,7 +4,7 @@ name: Clone voice (Multi-Engine Parallel Matrix)
 # standard GitHub Actions CPU runners ($0/month) using a 3-job Fan-Out / Fan-In
 # matrix (up to 16 parallel 4-vCPU runners inside GitHub Free's 20-runner cap):
 #   1. plan        : resolves TTS profile & splits dialogue.json into balanced shards
-#   2. synth-shard : synthesizes shards in parallel (qwen3-0.6b | qwen3-1.7b | fish-s2-pro)
+#   2. synth-shard : synthesizes shards in parallel (qwen3-0.6b | qwen3-1.7b | fish-s2-pro | zonos3-mini)
 #   3. assemble    : sample-exact 48 kHz PCM concat -> voiceover.mp3 + timeline.json + Telegram
 # Private payloads travel strictly through Cloudflare R2 under render-jobs/<job_id>/.
 # No GitHub Artifacts are produced.
@@ -25,7 +25,7 @@ on:
           - tar.zst
           - tar.gz
       tts_engine:
-        description: TTS engine profile (Qwen3 Apache 2.0 or Fish S2 Pro Research)
+        description: TTS engine profile (Qwen3 Apache 2.0, ZONOS3-Mini Apache 2.0 or Fish S2 Pro Research)
         required: false
         default: qwen3-0.6b
         type: choice
@@ -33,6 +33,7 @@ on:
           - qwen3-0.6b
           - qwen3-1.7b
           - fish-s2-pro
+          - zonos3-mini
       model_id:
         description: Optional model ID override (auto-resolved from tts_engine when empty)
         required: false
@@ -106,6 +107,10 @@ jobs:
             fish-s2-pro)
               BACKEND="fish-s2-pro"
               MODEL="${MODEL:-${S2_GGUF_REPO}/${S2_GGUF_FILE}}"
+              ;;
+            zonos3-mini)
+              BACKEND="zonos3"
+              MODEL="${MODEL:-Zyphra/ZONOS3-Mini-hf}"
               ;;
             qwen3-1.7b)
               BACKEND="qwen3"
@@ -212,6 +217,32 @@ jobs:
           python3 -m pip install --upgrade pip -q
           python3 -m pip install -q --index-url https://download.pytorch.org/whl/cpu torch torchaudio
           python3 -m pip install -q soundfile qwen-tts
+
+      # --- ZONOS3-Mini Transformers CPU runtime (Apache 2.0) ---
+      - name: Cache pip packages (zonos3)
+        if: needs.plan.outputs.backend == 'zonos3'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: zonos3-tts-pip-py312-v1
+          restore-keys: |
+            zonos3-tts-pip-py312-
+
+      - name: Cache Hugging Face weights (zonos3)
+        if: needs.plan.outputs.backend == 'zonos3'
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/.cache/huggingface
+          key: zonos3-hf-${{ needs.plan.outputs.model_id }}-v1
+          restore-keys: |
+            zonos3-hf-
+
+      - name: Install ZONOS3-Mini CPU runtime
+        if: needs.plan.outputs.backend == 'zonos3'
+        run: |
+          python3 -m pip install --upgrade pip -q
+          python3 -m pip install -q --index-url https://download.pytorch.org/whl/cpu torch
+          python3 -m pip install -q "transformers>=4.57" soundfile zyphra-textnorm
 
       # --- Fish Audio S2 Pro native C++ runtime (s2.cpp + Q4_K_M GGUF) ---
       - name: Cache s2.cpp binary

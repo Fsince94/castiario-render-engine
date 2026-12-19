@@ -46,18 +46,50 @@ from typing import Any, Callable
 ENGINE_QWEN_06B = "qwen3-0.6b"
 ENGINE_QWEN_17B = "qwen3-1.7b"
 ENGINE_FISH_S2 = "fish-s2-pro"
-VALID_ENGINES = (ENGINE_QWEN_06B, ENGINE_QWEN_17B, ENGINE_FISH_S2)
+ENGINE_ZONOS3_MINI = "zonos3-mini"
+VALID_ENGINES = (ENGINE_QWEN_06B, ENGINE_QWEN_17B, ENGINE_FISH_S2, ENGINE_ZONOS3_MINI)
 
 ENGINE_DEFAULT_MODELS: dict[str, str] = {
     ENGINE_QWEN_06B: "Qwen/Qwen3-TTS-12Hz-0.6B-Base",
     ENGINE_QWEN_17B: "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
     ENGINE_FISH_S2: "rodrigomt/s2-pro-gguf/s2-pro-q4_k_m.gguf",
+    ENGINE_ZONOS3_MINI: "Zyphra/ZONOS3-Mini-hf",
 }
 ENGINE_LABELS: dict[str, str] = {
     ENGINE_QWEN_06B: "Qwen3-TTS 0.6B",
     ENGINE_QWEN_17B: "Qwen3-TTS 1.7B",
     ENGINE_FISH_S2: "Fish Audio S2 Pro (s2.cpp Q4_K_M)",
+    ENGINE_ZONOS3_MINI: "ZONOS3-Mini (Zyphra, Apache 2.0)",
 }
+
+ZONOS3_LANGUAGE_ALIASES: dict[str, str] = {
+    "spanish": "es",
+    "es": "es",
+    "es-mx": "es",
+    "es-es": "es",
+    "english": "en_us",
+    "en": "en_us",
+    "en-us": "en_us",
+    "en-gb": "en_gb",
+    "french": "fr_fr",
+    "fr": "fr_fr",
+    "fr-fr": "fr_fr",
+    "german": "de",
+    "de": "de",
+    "italian": "it",
+    "it": "it",
+    "portuguese": "pt_br",
+    "pt": "pt_br",
+    "pt-br": "pt_br",
+}
+
+
+def zonos3_language_code(language: str) -> str:
+    """Map generic/BCP-47 language names to ZONOS3-Mini request codes (e.g. Spanish -> es)."""
+    norm = (language or "es").strip().lower().replace("_", "-")
+    if norm in ZONOS3_LANGUAGE_ALIASES:
+        return ZONOS3_LANGUAGE_ALIASES[norm]
+    return norm.replace("-", "_")
 
 DEFAULT_ENGINE = ENGINE_QWEN_06B
 DEFAULT_MODEL_ID = ENGINE_DEFAULT_MODELS[ENGINE_QWEN_06B]
@@ -395,6 +427,56 @@ def _make_qwen_synthesizer(
     return synth_line, (lambda: None)
 
 
+def _make_zonos3_synthesizer(
+    *,
+    model_id: str,
+    language: str,
+    ref_wav: Path,
+    ref_text: str,
+    threads: int,
+    line_count: int,
+) -> tuple[Callable[[int, str, str, Path], None], Callable[[], None]]:
+    # Lazy imports so --help, other engines, and unit tests run without torch/transformers installed.
+    del ref_text  # The Transformers checkpoint clones clips through the speaker embedding.
+    import soundfile as sf  # type: ignore[import-not-found]
+    import torch  # type: ignore[import-not-found]
+    from transformers import AutoModel  # type: ignore[import-not-found]
+
+    torch.set_num_threads(threads)
+    t0 = time.monotonic()
+    print(f"LOAD   engine=zonos3 model={model_id} device=cpu threads={threads} lines={line_count}")
+    model = AutoModel.from_pretrained(
+        model_id,
+        trust_remote_code=True,
+        dtype=torch.float32,
+    )
+    model = model.to("cpu").eval()
+    ref_waveform, ref_sr = sf.read(str(ref_wav), dtype="float32", always_2d=True)
+    speaker_embedding = model.embed_speaker(ref_waveform.T, int(ref_sr))
+    lang_code = zonos3_language_code(language)
+    print(
+        f"READY  model + speaker embedding prepared in {time.monotonic() - t0:.1f}s "
+        f"language={lang_code}"
+    )
+
+    def synth_line(idx: int, _line_id: str, text: str, raw_wav: Path) -> None:
+        out = model.generate(
+            text,
+            language=lang_code,
+            speaker_embedding=speaker_embedding,
+            seed=1 + idx,
+        )
+        waveform = out.waveform.detach().to("cpu", dtype=torch.float32).numpy()
+        sf.write(str(raw_wav), waveform, int(out.sampling_rate))
+
+    def cleanup() -> None:
+        nonlocal model, speaker_embedding
+        del model
+        del speaker_embedding
+
+    return synth_line, cleanup
+
+
 def _make_fish_s2_synthesizer(
     *,
     s2_bin: Path | None,
@@ -560,6 +642,16 @@ def synthesize_dialogue(
                 ci_quiet=ci_quiet,
             )
             qa_engine = "fish-s2-pro-cpp"
+        elif resolved_engine == ENGINE_ZONOS3_MINI:
+            synth_line, cleanup = _make_zonos3_synthesizer(
+                model_id=resolved_model,
+                language=language,
+                ref_wav=ref_wav,
+                ref_text=ref_text,
+                threads=effective_threads,
+                line_count=len(lines_in),
+            )
+            qa_engine = "zonos3-mini-cpu"
         else:
             synth_line, cleanup = _make_qwen_synthesizer(
                 model_id=resolved_model,
@@ -811,6 +903,16 @@ def synthesize_shard(
                 ci_quiet=ci_quiet,
             )
             qa_engine = "fish-s2-pro-cpp"
+        elif resolved_engine == ENGINE_ZONOS3_MINI:
+            synth_line, cleanup = _make_zonos3_synthesizer(
+                model_id=resolved_model,
+                language=language,
+                ref_wav=ref_wav,
+                ref_text=ref_text,
+                threads=effective_threads,
+                line_count=len(selected),
+            )
+            qa_engine = "zonos3-mini-cpu"
         else:
             synth_line, cleanup = _make_qwen_synthesizer(
                 model_id=resolved_model,
@@ -1018,7 +1120,12 @@ def assemble_dialogue(
         encoding="utf-8",
     )
 
-    qa_engine = "fish-s2-pro-cpp" if resolved_engine == ENGINE_FISH_S2 else "qwen3-tts-cpu"
+    if resolved_engine == ENGINE_FISH_S2:
+        qa_engine = "fish-s2-pro-cpp"
+    elif resolved_engine == ENGINE_ZONOS3_MINI:
+        qa_engine = "zonos3-mini-cpu"
+    else:
+        qa_engine = "qwen3-tts-cpu"
     qa_report = {
         "verdict": "PASS",
         "mode": "parallel-matrix",
@@ -1047,7 +1154,10 @@ def assemble_dialogue(
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Clone voice over dialogue.json using Qwen3-TTS (0.6B/1.7B) or Fish Audio S2 Pro (s2.cpp) on CPU."
+        description=(
+            "Clone voice over dialogue.json using Qwen3-TTS (0.6B/1.7B), "
+            "ZONOS3-Mini (Transformers) or Fish Audio S2 Pro (s2.cpp) on CPU."
+        )
     )
     p.add_argument("--voice-dir", type=Path, required=True)
     p.add_argument("--out-dir", type=Path, default=None)
