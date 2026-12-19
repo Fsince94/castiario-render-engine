@@ -1368,6 +1368,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("Edge0/Audio8-TTS-Realistic-Air", text)
         self.assertIn("voxcpm2", text)
         self.assertIn("openbmb/VoxCPM2", text)
+        self.assertIn("VOXCPM2_LOCAL_DIR", text)
+        self.assertIn("Download VoxCPM2 weights", text)
         self.assertIn("torch==2.8.0", text)
         self.assertIn("transformers==4.57.3", text)
         self.assertIn("Qwen/Qwen3-TTS-12Hz-0.6B-Base", text)

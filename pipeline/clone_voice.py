@@ -562,8 +562,10 @@ def _make_voxcpm2_synthesizer(
     torch.set_num_threads(threads)
     t0 = time.monotonic()
     print(f"LOAD   engine=voxcpm2 model={model_id} device=cpu threads={threads} lines={line_count}")
+    local_dir = os.environ.get("VOXCPM2_LOCAL_DIR", "").strip()
+    source = local_dir if local_dir and (Path(local_dir) / "model.safetensors").is_file() else model_id
     model = VoxCPM.from_pretrained(
-        model_id,
+        source,
         load_denoiser=False,
         optimize=False,
         device="cpu",

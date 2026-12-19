@@ -76,6 +76,8 @@ env:
   S2_GGUF_REPO: rodrigomt/s2-pro-gguf
   S2_GGUF_FILE: s2-pro-q4_k_m.gguf
   S2_CACHE_DIR: /home/runner/.cache/s2-cpp
+  VOXCPM2_HF_REPO: openbmb/VoxCPM2
+  VOXCPM2_LOCAL_DIR: /home/runner/.cache/voxcpm2/models/VoxCPM2
 
 jobs:
   plan:
@@ -290,14 +292,14 @@ jobs:
           restore-keys: |
             voxcpm2-tts-pip-py312-
 
-      - name: Cache Hugging Face weights (voxcpm2)
+      - name: Cache VoxCPM2 weights
         if: needs.plan.outputs.backend == 'voxcpm2'
         uses: actions/cache@v4
         with:
-          path: /home/runner/.cache/huggingface
-          key: voxcpm2-hf-${{ needs.plan.outputs.model_id }}-v1
+          path: /home/runner/.cache/voxcpm2/models
+          key: voxcpm2-model-${{ env.VOXCPM2_HF_REPO }}-v1
           restore-keys: |
-            voxcpm2-hf-
+            voxcpm2-model-
 
       - name: Install VoxCPM2 CPU runtime
         if: needs.plan.outputs.backend == 'voxcpm2'
@@ -305,6 +307,20 @@ jobs:
           python3 -m pip install --upgrade pip -q
           python3 -m pip install -q --index-url https://download.pytorch.org/whl/cpu "torch==2.8.0" "torchaudio==2.8.0"
           python3 -m pip install -q voxcpm
+
+      - name: Download VoxCPM2 weights
+        if: needs.plan.outputs.backend == 'voxcpm2'
+        run: |
+          DEST="${VOXCPM2_LOCAL_DIR}"
+          mkdir -p "${DEST}"
+          for f in config.json model.safetensors audiovae.pth tokenizer.json tokenizer_config.json special_tokens_map.json tokenization_voxcpm2.py; do
+            if [ ! -s "${DEST}/${f}" ]; then
+              curl -fSL --retry 5 --retry-delay 5 --retry-all-errors -C - \
+                -o "${DEST}/${f}" \
+                "https://huggingface.co/${VOXCPM2_HF_REPO}/resolve/main/${f}"
+            fi
+          done
+          ls -lh "${DEST}"
 
       # --- Fish Audio S2 Pro native C++ runtime (s2.cpp + Q4_K_M GGUF) ---
       - name: Cache s2.cpp binary
