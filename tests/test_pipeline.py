@@ -1366,6 +1366,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("Zyphra/ZONOS3-Mini-hf", text)
         self.assertIn("audio8-realistic-air", text)
         self.assertIn("Edge0/Audio8-TTS-Realistic-Air", text)
+        self.assertIn("voxcpm2", text)
+        self.assertIn("openbmb/VoxCPM2", text)
         self.assertIn("torch==2.8.0", text)
         self.assertIn("transformers==4.57.3", text)
         self.assertIn("Qwen/Qwen3-TTS-12Hz-0.6B-Base", text)
@@ -1379,6 +1381,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("needs.plan.outputs.backend == 'fish-s2-pro'", text)
         self.assertIn("needs.plan.outputs.backend == 'zonos3'", text)
         self.assertIn("needs.plan.outputs.backend == 'audio8'", text)
+        self.assertIn("needs.plan.outputs.backend == 'voxcpm2'", text)
         self.assertIn("fromJson(needs.plan.outputs.shards)", text)
         self.assertIn("max-parallel: 16", text)
         self.assertIn("fail-fast: false", text)
@@ -1393,7 +1396,7 @@ class WorkflowTests(unittest.TestCase):
             inputs = self.trigger(data)["workflow_dispatch"]["inputs"]
             self.assertEqual(
                 inputs["tts_engine"]["options"],
-                ["qwen3-0.6b", "qwen3-1.7b", "fish-s2-pro", "zonos3-mini", "audio8-realistic-air"],
+                ["qwen3-0.6b", "qwen3-1.7b", "fish-s2-pro", "zonos3-mini", "audio8-realistic-air", "voxcpm2"],
             )
             self.assertEqual(inputs["tts_engine"]["default"], "qwen3-0.6b")
             self.assertEqual(set(data["jobs"]), {"plan", "synth-shard", "assemble"})
@@ -1430,6 +1433,10 @@ class VoiceCloneTests(TempDirTestCase):
             clone_voice.resolve_engine_and_model("audio8-realistic-air", ""),
             ("audio8-realistic-air", "Edge0/Audio8-TTS-Realistic-Air"),
         )
+        self.assertEqual(
+            clone_voice.resolve_engine_and_model("voxcpm2", ""),
+            ("voxcpm2", "openbmb/VoxCPM2"),
+        )
         # Legacy caller passing only --model-id with 1.7B keeps working.
         self.assertEqual(
             clone_voice.resolve_engine_and_model("qwen3-0.6b", "Qwen/Qwen3-TTS-12Hz-1.7B-Base"),
@@ -1457,6 +1464,7 @@ class VoiceCloneTests(TempDirTestCase):
             ("fish-s2-pro", "rodrigomt/s2-pro-gguf/s2-pro-q4_k_m.gguf", True),
             ("zonos3-mini", "Zyphra/ZONOS3-Mini-hf", False),
             ("audio8-realistic-air", "Edge0/Audio8-TTS-Realistic-Air", False),
+            ("voxcpm2", "openbmb/VoxCPM2", False),
         ]
         for engine, expected_model, expect_research_note in cases:
             buf = io.StringIO()

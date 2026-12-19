@@ -4,7 +4,7 @@ name: Clone voice (Multi-Engine Parallel Matrix)
 # standard GitHub Actions CPU runners ($0/month) using a 3-job Fan-Out / Fan-In
 # matrix (up to 16 parallel 4-vCPU runners inside GitHub Free's 20-runner cap):
 #   1. plan        : resolves TTS profile & splits dialogue.json into balanced shards
-#   2. synth-shard : synthesizes shards in parallel (qwen3-0.6b | qwen3-1.7b | fish-s2-pro | zonos3-mini | audio8-realistic-air)
+#   2. synth-shard : synthesizes shards in parallel (qwen3-0.6b | qwen3-1.7b | fish-s2-pro | zonos3-mini | audio8-realistic-air | voxcpm2)
 #   3. assemble    : sample-exact 48 kHz PCM concat -> voiceover.mp3 + timeline.json + Telegram
 # Private payloads travel strictly through Cloudflare R2 under render-jobs/<job_id>/.
 # No GitHub Artifacts are produced.
@@ -25,7 +25,7 @@ on:
           - tar.zst
           - tar.gz
       tts_engine:
-        description: TTS engine profile (Qwen3 Apache 2.0, ZONOS3-Mini Apache 2.0, Audio8-TTS Apache 2.0 or Fish S2 Pro Research)
+        description: TTS engine profile (Qwen3, ZONOS3-Mini, Audio8-TTS and VoxCPM2 are Apache 2.0; Fish S2 Pro is Research)
         required: false
         default: qwen3-0.6b
         type: choice
@@ -35,6 +35,7 @@ on:
           - fish-s2-pro
           - zonos3-mini
           - audio8-realistic-air
+          - voxcpm2
       model_id:
         description: Optional model ID override (auto-resolved from tts_engine when empty)
         required: false
@@ -116,6 +117,10 @@ jobs:
             audio8-realistic-air)
               BACKEND="audio8"
               MODEL="${MODEL:-Edge0/Audio8-TTS-Realistic-Air}"
+              ;;
+            voxcpm2)
+              BACKEND="voxcpm2"
+              MODEL="${MODEL:-openbmb/VoxCPM2}"
               ;;
             qwen3-1.7b)
               BACKEND="qwen3"
@@ -274,6 +279,32 @@ jobs:
           python3 -m pip install --upgrade pip -q
           python3 -m pip install -q --index-url https://download.pytorch.org/whl/cpu "torch==2.8.0" "torchaudio==2.8.0"
           python3 -m pip install -q "transformers==4.57.3" soundfile safetensors
+
+      # --- VoxCPM2 PyTorch CPU runtime (Apache 2.0) ---
+      - name: Cache pip packages (voxcpm2)
+        if: needs.plan.outputs.backend == 'voxcpm2'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: voxcpm2-tts-pip-py312-v1
+          restore-keys: |
+            voxcpm2-tts-pip-py312-
+
+      - name: Cache Hugging Face weights (voxcpm2)
+        if: needs.plan.outputs.backend == 'voxcpm2'
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/.cache/huggingface
+          key: voxcpm2-hf-${{ needs.plan.outputs.model_id }}-v1
+          restore-keys: |
+            voxcpm2-hf-
+
+      - name: Install VoxCPM2 CPU runtime
+        if: needs.plan.outputs.backend == 'voxcpm2'
+        run: |
+          python3 -m pip install --upgrade pip -q
+          python3 -m pip install -q --index-url https://download.pytorch.org/whl/cpu "torch==2.8.0" "torchaudio==2.8.0"
+          python3 -m pip install -q voxcpm
 
       # --- Fish Audio S2 Pro native C++ runtime (s2.cpp + Q4_K_M GGUF) ---
       - name: Cache s2.cpp binary

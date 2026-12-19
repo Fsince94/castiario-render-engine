@@ -48,7 +48,15 @@ ENGINE_QWEN_17B = "qwen3-1.7b"
 ENGINE_FISH_S2 = "fish-s2-pro"
 ENGINE_ZONOS3_MINI = "zonos3-mini"
 ENGINE_AUDIO8 = "audio8-realistic-air"
-VALID_ENGINES = (ENGINE_QWEN_06B, ENGINE_QWEN_17B, ENGINE_FISH_S2, ENGINE_ZONOS3_MINI, ENGINE_AUDIO8)
+ENGINE_VOXCPM2 = "voxcpm2"
+VALID_ENGINES = (
+    ENGINE_QWEN_06B,
+    ENGINE_QWEN_17B,
+    ENGINE_FISH_S2,
+    ENGINE_ZONOS3_MINI,
+    ENGINE_AUDIO8,
+    ENGINE_VOXCPM2,
+)
 
 ENGINE_DEFAULT_MODELS: dict[str, str] = {
     ENGINE_QWEN_06B: "Qwen/Qwen3-TTS-12Hz-0.6B-Base",
@@ -56,6 +64,7 @@ ENGINE_DEFAULT_MODELS: dict[str, str] = {
     ENGINE_FISH_S2: "rodrigomt/s2-pro-gguf/s2-pro-q4_k_m.gguf",
     ENGINE_ZONOS3_MINI: "Zyphra/ZONOS3-Mini-hf",
     ENGINE_AUDIO8: "Edge0/Audio8-TTS-Realistic-Air",
+    ENGINE_VOXCPM2: "openbmb/VoxCPM2",
 }
 ENGINE_LABELS: dict[str, str] = {
     ENGINE_QWEN_06B: "Qwen3-TTS 0.6B",
@@ -63,6 +72,7 @@ ENGINE_LABELS: dict[str, str] = {
     ENGINE_FISH_S2: "Fish Audio S2 Pro (s2.cpp Q4_K_M)",
     ENGINE_ZONOS3_MINI: "ZONOS3-Mini (Zyphra, Apache 2.0)",
     ENGINE_AUDIO8: "Audio8-TTS Realistic Air (Apache 2.0)",
+    ENGINE_VOXCPM2: "VoxCPM2 (OpenBMB, Apache 2.0)",
 }
 
 ZONOS3_LANGUAGE_ALIASES: dict[str, str] = {
@@ -536,6 +546,51 @@ def _make_audio8_synthesizer(
     return synth_line, cleanup
 
 
+def _make_voxcpm2_synthesizer(
+    *,
+    model_id: str,
+    ref_wav: Path,
+    ref_text: str,
+    threads: int,
+    line_count: int,
+) -> tuple[Callable[[int, str, str, Path], None], Callable[[], None]]:
+    # Lazy imports so --help, other engines, and unit tests run without torch/voxcpm installed.
+    import soundfile as sf  # type: ignore[import-not-found]
+    import torch  # type: ignore[import-not-found]
+    from voxcpm import VoxCPM  # type: ignore[import-not-found]
+
+    torch.set_num_threads(threads)
+    t0 = time.monotonic()
+    print(f"LOAD   engine=voxcpm2 model={model_id} device=cpu threads={threads} lines={line_count}")
+    model = VoxCPM.from_pretrained(
+        model_id,
+        load_denoiser=False,
+        optimize=False,
+        device="cpu",
+    )
+    sample_rate = int(model.tts_model.sample_rate)
+    ref_path = str(ref_wav)
+    print(f"READY  model prepared in {time.monotonic() - t0:.1f}s sample_rate={sample_rate}")
+
+    def synth_line(idx: int, _line_id: str, text: str, raw_wav: Path) -> None:
+        wav = model.generate(
+            text=text,
+            prompt_wav_path=ref_path,
+            prompt_text=ref_text,
+            reference_wav_path=ref_path,
+            cfg_value=2.0,
+            inference_timesteps=10,
+            seed=1 + idx,
+        )
+        sf.write(str(raw_wav), wav, sample_rate)
+
+    def cleanup() -> None:
+        nonlocal model
+        del model
+
+    return synth_line, cleanup
+
+
 def _make_fish_s2_synthesizer(
     *,
     s2_bin: Path | None,
@@ -720,6 +775,15 @@ def synthesize_dialogue(
                 line_count=len(lines_in),
             )
             qa_engine = "audio8-realistic-air-cpu"
+        elif resolved_engine == ENGINE_VOXCPM2:
+            synth_line, cleanup = _make_voxcpm2_synthesizer(
+                model_id=resolved_model,
+                ref_wav=ref_wav,
+                ref_text=ref_text,
+                threads=effective_threads,
+                line_count=len(lines_in),
+            )
+            qa_engine = "voxcpm2-cpu"
         else:
             synth_line, cleanup = _make_qwen_synthesizer(
                 model_id=resolved_model,
@@ -990,6 +1054,15 @@ def synthesize_shard(
                 line_count=len(selected),
             )
             qa_engine = "audio8-realistic-air-cpu"
+        elif resolved_engine == ENGINE_VOXCPM2:
+            synth_line, cleanup = _make_voxcpm2_synthesizer(
+                model_id=resolved_model,
+                ref_wav=ref_wav,
+                ref_text=ref_text,
+                threads=effective_threads,
+                line_count=len(selected),
+            )
+            qa_engine = "voxcpm2-cpu"
         else:
             synth_line, cleanup = _make_qwen_synthesizer(
                 model_id=resolved_model,
@@ -1203,6 +1276,8 @@ def assemble_dialogue(
         qa_engine = "zonos3-mini-cpu"
     elif resolved_engine == ENGINE_AUDIO8:
         qa_engine = "audio8-realistic-air-cpu"
+    elif resolved_engine == ENGINE_VOXCPM2:
+        qa_engine = "voxcpm2-cpu"
     else:
         qa_engine = "qwen3-tts-cpu"
     qa_report = {
@@ -1235,7 +1310,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description=(
             "Clone voice over dialogue.json using Qwen3-TTS (0.6B/1.7B), "
-            "ZONOS3-Mini or Audio8-TTS Realistic Air (Transformers) or Fish Audio S2 Pro (s2.cpp) on CPU."
+            "ZONOS3-Mini, Audio8-TTS Realistic Air or VoxCPM2 (Transformers/PyTorch) or Fish Audio S2 Pro (s2.cpp) on CPU."
         )
     )
     p.add_argument("--voice-dir", type=Path, required=True)
