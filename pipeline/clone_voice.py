@@ -582,7 +582,6 @@ def _make_voxcpm2_synthesizer(
             reference_wav_path=ref_path,
             cfg_value=2.0,
             inference_timesteps=10,
-            seed=1 + idx,
         )
         sf.write(str(raw_wav), wav, sample_rate)
 
