@@ -1366,6 +1366,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("Zyphra/ZONOS3-Mini-hf", text)
         self.assertIn("audio8-realistic-air", text)
         self.assertIn("Edge0/Audio8-TTS-Realistic-Air", text)
+        self.assertIn("torch==2.8.0", text)
+        self.assertIn("transformers==4.57.3", text)
         self.assertIn("Qwen/Qwen3-TTS-12Hz-0.6B-Base", text)
         self.assertIn("Qwen/Qwen3-TTS-12Hz-1.7B-Base", text)
         self.assertIn("https://github.com/rodrigomatta/s2.cpp.git", text)

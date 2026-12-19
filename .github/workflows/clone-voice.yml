@@ -255,7 +255,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/pip
-          key: audio8-tts-pip-py312-v1
+          key: audio8-tts-pip-py312-v2
           restore-keys: |
             audio8-tts-pip-py312-
 
@@ -272,8 +272,8 @@ jobs:
         if: needs.plan.outputs.backend == 'audio8'
         run: |
           python3 -m pip install --upgrade pip -q
-          python3 -m pip install -q --index-url https://download.pytorch.org/whl/cpu torch torchaudio
-          python3 -m pip install -q "transformers>=4.57.0,<5" soundfile safetensors
+          python3 -m pip install -q --index-url https://download.pytorch.org/whl/cpu "torch==2.8.0" "torchaudio==2.8.0"
+          python3 -m pip install -q "transformers==4.57.3" soundfile safetensors
 
       # --- Fish Audio S2 Pro native C++ runtime (s2.cpp + Q4_K_M GGUF) ---
       - name: Cache s2.cpp binary
